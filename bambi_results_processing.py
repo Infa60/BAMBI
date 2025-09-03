@@ -28,8 +28,8 @@ path = "/Users/mathieubourgeois/Documents/BAMBI_Data"
 
 anthropo_file = f"{path}/3_months_validity_and_reliability.csv"
 
-outcome_type = "no"
-children_type = "HR"
+outcome_type = "ESMAC"
+children_type = "no"
 
 if outcome_type == "ESMAC":
     point_of_vue = True
@@ -463,7 +463,7 @@ for i, bambiID in enumerate(results_struct.dtype.names):
     ank_mouv_row["distance_travel_ankle (mm)"] = np.sum(distances_ankle_travel)
 
     # Call function to plot ellipsoid and stickman, retrieve geometric stats
-    stats_ankle_ellipsoid, ellipsoid_ankle_size = plot_ellipsoid_and_points_stickman(
+    stats_ankle_ellipsoid, ellipsoid_ankle_size, point_in_ellipsoid_ankle_size = plot_ellipsoid_and_points_stickman(
         pos_ankle,
         RANK,
         LANK,
@@ -500,6 +500,10 @@ for i, bambiID in enumerate(results_struct.dtype.names):
         ank_mouv_row["medio_lateral_ellipsoid_length (cm)"] = ellipsoid_ankle_size[0]
         ank_mouv_row["antero_posterior_ellipsoid_length (cm)"] = ellipsoid_ankle_size[1]
         ank_mouv_row["vertical_ellipsoid_length (cm)"] = ellipsoid_ankle_size[2]
+
+        ank_mouv_row["medio_lateral_point_in_ellipsoid_length (cm)"] = point_in_ellipsoid_ankle_size[0]
+        ank_mouv_row["antero_posterior_point_in_ellipsoid_length (cm)"] = point_in_ellipsoid_ankle_size[1]
+        ank_mouv_row["vertical_point_in_ellipsoid_length (cm)"] = point_in_ellipsoid_ankle_size[2]
 
     ## Hand to mouth contact
     if results_struct[bambiID]["marker_category"][0][0][0] == "full":
@@ -616,7 +620,7 @@ for i, bambiID in enumerate(results_struct.dtype.names):
     )
 
     ## Wrist ellipsoid
-    stats_right_wrist_ellipsoid, ellipsoid_size_right_wrist = plot_ellipsoid_and_points_stickman(
+    stats_right_wrist_ellipsoid, ellipsoid_size_right_wrist, point_in_ellipsoid_right_wrist_size = plot_ellipsoid_and_points_stickman(
         RWRA,
         RANK,
         LANK,
@@ -655,7 +659,11 @@ for i, bambiID in enumerate(results_struct.dtype.names):
         wrist_mouv_row["antero_posterior_right_ellipsoid_length (cm)"] = ellipsoid_size_right_wrist[1]
         wrist_mouv_row["vertical_ellipsoid_right_length (cm)"] = ellipsoid_size_right_wrist[2]
 
-    stats_left_wrist_ellipsoid, ellipsoid_size_left_wrist = plot_ellipsoid_and_points_stickman(
+        wrist_mouv_row["medio_lateral_right_point_in_ellipsoid_length (cm)"] = point_in_ellipsoid_right_wrist_size[0]
+        wrist_mouv_row["antero_posterior_right_point_in_ellipsoid_length (cm)"] = point_in_ellipsoid_right_wrist_size[1]
+        wrist_mouv_row["vertical_right_point_in_ellipsoid_length (cm)"] = point_in_ellipsoid_right_wrist_size[2]
+
+    stats_left_wrist_ellipsoid, ellipsoid_size_left_wrist, point_in_ellipsoid_left_wrist_size = plot_ellipsoid_and_points_stickman(
         LWRA,
         RANK,
         LANK,
@@ -693,6 +701,10 @@ for i, bambiID in enumerate(results_struct.dtype.names):
         wrist_mouv_row["medio_lateral_left_ellipsoid_length (cm)"] = ellipsoid_size_left_wrist[0]
         wrist_mouv_row["antero_posterior_left_ellipsoid_length (cm)"] = ellipsoid_size_left_wrist[1]
         wrist_mouv_row["vertical_ellipsoid_left_length (cm)"] = ellipsoid_size_left_wrist[2]
+
+        wrist_mouv_row["medio_lateral_left_point_in_ellipsoid_length (cm)"] = point_in_ellipsoid_left_wrist_size[0]
+        wrist_mouv_row["antero_posterior_left_point_in_ellipsoid_length (cm)"] = point_in_ellipsoid_left_wrist_size[1]
+        wrist_mouv_row["vertical_left_point_in_ellipsoid_length (cm)"] = point_in_ellipsoid_left_wrist_size[2]
 
     ## Head rotation
     # head_rotation(CSHD, FSHD, LSHD, RSHD, LSHO, RSHO, LPEL, RPEL, threshold=(-5, 5), time_vector=time_duration, plot=False)

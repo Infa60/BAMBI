@@ -211,11 +211,12 @@ def plot_ellipsoid_and_points_stickman(
         (a, b) for (a, b) in base_connections if (a in marker_dict and b in marker_dict)
     ]
 
-    ellipsoid_size = np.round([np.max(enclosed_points[:,0])-np.min(enclosed_points[:,0]),
-                      np.max(enclosed_points[:,1])-np.min(enclosed_points[:,1]),
-                      np.max(enclosed_points[:,2])-np.min(enclosed_points[:,2])],3)
+    point_in_ellipsoid_size = np.round([np.max(enclosed_points[:,0])-np.min(enclosed_points[:,0]),
+                                           np.max(enclosed_points[:,1])-np.min(enclosed_points[:,1]),
+                                           np.max(enclosed_points[:,2])-np.min(enclosed_points[:,2])],3)
+
     # First viewpoint
-    plot_ellipsoid_scene(marker_dict, stickman_connections, pca, threshold, mean, bambiID, folder_save_path, elev=20,
+    ellipsoid_size = plot_ellipsoid_scene(marker_dict, stickman_connections, pca, threshold, mean, bambiID, folder_save_path, elev=20,
                          azim=30, points=points, enclosed_points=enclosed_points, inside_point=inside_point,
                          outside_point=outside_point, interactive=interactive)
 
@@ -225,7 +226,7 @@ def plot_ellipsoid_and_points_stickman(
                              elev=20, azim=120, points=points, enclosed_points=enclosed_points,
                              inside_point=inside_point, outside_point=outside_point, interactive=interactive)
 
-    return stats_outcome, ellipsoid_size
+    return stats_outcome, ellipsoid_size, point_in_ellipsoid_size
 
 
 def plot_ellipsoid_scene(marker_dict, stickman_connections, pca, threshold, mean,
@@ -286,6 +287,10 @@ def plot_ellipsoid_scene(marker_dict, stickman_connections, pca, threshold, mean
     z_e = ellipsoid_rotated[..., 2] + mean[2]
     ax.plot_surface(x_e, y_e, z_e, color="red", alpha=0.3)
 
+    ellipsoid_size = np.round([np.max(x_e)-np.min(x_e),
+                      np.max(y_e)-np.min(y_e),
+                      np.max(z_e)-np.min(z_e)],3)
+
     # Labels and equal axis limits
     ax.set_xlabel("X Axis (cm)")
     ax.set_ylabel("Y Axis (cm)")
@@ -318,6 +323,8 @@ def plot_ellipsoid_scene(marker_dict, stickman_connections, pca, threshold, mean
         plt.show()
     else:
         plt.close(fig)
+
+    return ellipsoid_size
 
 def valid(p):
     return (p is not None) and np.isfinite(p).all()
