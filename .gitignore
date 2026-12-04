@@ -1,2 +1,19 @@
+
+# Ignorer les fichiers compilés Python
 *.pyc
+*.pyo
+*.pyd
+*.csv
+*.png
+*.jpeg
+*.xlsx
+*.html
+*.txt
+*.svg
+
+# Ignorer le dossier de cache de Python
 __pycache__/
+
+# Environnement de développement JetBrains
+.idea/
+.claude/
