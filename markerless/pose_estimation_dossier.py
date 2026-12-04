@@ -78,21 +78,161 @@ def output_paths(video_path, input_dir, output_dir, model_folder):
 
 
 # ==========================================
+# SELECTION DE LA PERSONNE
+# ==========================================
+# Le pipeline ENABLE garde la personne dont la boite est la plus grande
+# (pose2d.inference.select_patient). Pour "center", l'adaptateur remplace a
+# l'execution la fonction utilisee par pose2d.extractor, sans modifier les
+# fichiers ENABLE : on garde la personne dont le centre de boite est le plus
+# proche du centre de l'image.
+
+PERSON_SELECTIONS = ("largest", "center")
+
+# Reglages par defaut (cles = arguments de install_person_selection)
+DEFAULT_SELECTION = {"mode": "largest", "min_area_ratio": 0.0, "track": False,
+                     "track_min_iou": 0.3, "reacquire_after": 60}
+
+# Etat de la video en cours (remis a zero par reset_person_tracking)
+_state = {"hw": None, "ref_box": None, "lost": 0}
+
+
+def reset_person_tracking():
+    """A appeler avant chaque video : oublie la personne suivie."""
+    _state.update(hw=None, ref_box=None, lost=0)
+
+
+def _iou(a, b):
+    x1, y1 = max(a[0], b[0]), max(a[1], b[1])
+    x2, y2 = min(a[2], b[2]), min(a[3], b[3])
+    inter = max(0.0, x2 - x1) * max(0.0, y2 - y1)
+    union = ((a[2] - a[0]) * (a[3] - a[1]) + (b[2] - b[0]) * (b[3] - b[1]) - inter)
+    return inter / union if union > 0 else 0.0
+
+
+def install_person_selection(mode, min_area_ratio=0.0, track=True, track_min_iou=0.3,
+                             reacquire_after=60):
+    """Installe le choix de la personne dans pose2d.extractor.
+
+    mode : critere de choix initial, "largest" (comportement ENABLE) ou
+    "center" (centre de boite le plus proche du centre de l'image).
+    min_area_ratio : avec "center", ignore les boites plus petites que cette
+    fraction de la plus grande (0 = aucune exclusion).
+    track : une fois la personne choisie, garder a chaque frame la boite qui
+    recouvre le plus (IoU) celle de la frame precedente. Si aucune boite n'a
+    un IoU >= track_min_iou, la frame est sans detection (pas de bascule sur
+    une autre personne). Apres `reacquire_after` frames perdues d'affilee, la
+    personne est re-choisie par le critere initial (None = jamais).
+    """
+    import numpy as np
+    import pose2d.extractor as extractor
+    from pose2d import inference
+
+    if mode not in PERSON_SELECTIONS:
+        raise ValueError(f"PERSON_SELECTION inconnu : {mode!r} (attendu {PERSON_SELECTIONS})")
+
+    # Remise a l'etat ENABLE
+    extractor.select_patient = inference.select_patient
+    extractor.infer_frame = inference.infer_frame
+    reset_person_tracking()
+    if mode == "largest" and not track:
+        return
+
+    def infer_frame_recording_shape(frame, pose_model, *args, **kwargs):
+        _state["hw"] = frame.shape[:2]
+        return inference.infer_frame(frame, pose_model, *args, **kwargs)
+
+    def initial_choice(boxes):
+        areas = np.array([inference.bbox_area(b) for b in boxes])
+        if mode == "largest" or _state["hw"] is None:
+            return int(np.argmax(areas))
+        height, width = _state["hw"]
+        candidates = np.flatnonzero(areas >= min_area_ratio * areas.max())
+        dist = [np.hypot((boxes[i][0] + boxes[i][2]) / 2 - width / 2,
+                         (boxes[i][1] + boxes[i][3]) / 2 - height / 2) for i in candidates]
+        return int(candidates[int(np.argmin(dist))])
+
+    def select(predictions):
+        if not predictions:
+            if track and _state["ref_box"] is not None:
+                _state["lost"] += 1
+            return None, None, 0
+        boxes = [inference._as_bbox(p) for p in predictions]
+
+        can_reacquire = reacquire_after is not None and _state["lost"] >= reacquire_after
+        if not track or _state["ref_box"] is None or can_reacquire:
+            best = initial_choice(boxes)
+        else:
+            overlaps = [_iou(_state["ref_box"], b) for b in boxes]
+            best = int(np.argmax(overlaps))
+            if overlaps[best] < track_min_iou:   # personne suivie absente : pas de bascule
+                _state["lost"] += 1
+                return None, None, len(predictions)
+
+        _state["ref_box"], _state["lost"] = boxes[best], 0
+        return predictions[best], boxes[best], len(predictions)
+
+    extractor.infer_frame = infer_frame_recording_shape
+    extractor.select_patient = select
+
+
+def tag_person_selection(json_path, mode, min_area_ratio, track, track_min_iou,
+                         reacquire_after):
+    """Ecrit les parametres de selection dans le JSON (ENABLE ecrit "largest_bbox")."""
+    if (mode == "largest" and not track) or not os.path.exists(json_path):
+        return
+    with open(json_path) as f:
+        payload = json.load(f)
+    params = payload.setdefault("params", {})
+    params["person_selection"] = ("closest_to_image_center" if mode == "center"
+                                  else "largest_bbox")
+    params["person_selection_min_area_ratio"] = min_area_ratio
+    params["person_tracking"] = ({"min_iou": track_min_iou,
+                                  "reacquire_after_frames": reacquire_after}
+                                 if track else None)
+    with open(json_path, "w") as f:
+        json.dump(payload, f)
+
+
+# ==========================================
 # TRAITEMENT D'UN MODELE (dans le bon env)
 # ==========================================
 
+def model_identity(model):
+    """(backend, nom du modele 2D, dossier de sortie) d'une entree de MODELS."""
+    backend = model.get("backend", config.BACKEND)
+    pose_model_name = model.get("pose_model") or config.default_pose_model(backend)
+    return backend, pose_model_name, config.model_folder_name(pose_model_name,
+                                                               label=model.get("label"))
+
+
+def _log_prefix():
+    return f"[W{config.WORKER_ID}] " if config.WORKER_ID is not None else ""
+
+
 def process_model(model, input_dir, output_dir, annotate=True, overwrite=False,
-                  recursive=False):
-    """Toutes les videos du dossier avec un modele ; ecrit <sortie>/<label>/."""
+                  recursive=False, shard=None, selection=None):
+    """Toutes les videos du dossier avec un modele ; ecrit <sortie>/<label>/.
+
+    shard=(i, n) : ce processus est le worker i parmi n et ne traite que les
+    videos d'indices i, i+n, i+2n... ; son bilan va dans resume_pose.w<i>.json
+    (fusionne ensuite par run_workers).
+    """
     from backends.loading import load_pose_model
     from pose2d.extractor import extract_video
 
-    backend = model.get("backend", config.BACKEND)
-    pose_model_name = model.get("pose_model") or config.default_pose_model(backend)
-    model_folder = config.model_folder_name(pose_model_name, label=model.get("label"))
+    backend, pose_model_name, model_folder = model_identity(model)
+    prefix = _log_prefix()
+    selection = dict(DEFAULT_SELECTION, **(selection or {}))
+    install_person_selection(**selection)
 
     videos = list_videos(input_dir, recursive)
-    print(f"### {len(videos)} video(s) dans {input_dir}")
+    if shard:
+        index, count = shard
+        n_total = len(videos)
+        videos = videos[index::count]
+        print(f"### {prefix}{len(videos)} video(s) sur {n_total} pour ce worker.")
+    else:
+        print(f"### {len(videos)} video(s) dans {input_dir}")
     if not videos:
         return []
 
@@ -101,7 +241,7 @@ def process_model(model, input_dir, output_dir, annotate=True, overwrite=False,
     for idx, video_path in enumerate(videos, start=1):
         json_path, annotated_path = output_paths(video_path, input_dir, output_dir,
                                                  model_folder)
-        header = f"[{idx}/{len(videos)}] {os.path.relpath(video_path, input_dir)}"
+        header = f"{prefix}[{idx}/{len(videos)}] {os.path.relpath(video_path, input_dir)}"
 
         if os.path.exists(json_path) and not overwrite:
             print(f"### {header} -> DEJA TRAITE")
@@ -123,6 +263,7 @@ def process_model(model, input_dir, output_dir, annotate=True, overwrite=False,
         os.makedirs(os.path.dirname(json_path), exist_ok=True)
         out_video = annotated_path if annotate else None
         started = time.time()
+        reset_person_tracking()
         try:
             if hasattr(pose_model, "extract_video"):   # MediaPipe : extraction propre
                 stats = pose_model.extract_video(video_path, json_path,
@@ -132,6 +273,7 @@ def process_model(model, input_dir, output_dir, annotate=True, overwrite=False,
                                       pose_model=pose_model, annotated_path=out_video,
                                       model_name=pose_model_name,
                                       reference_json=reference_json)
+                tag_person_selection(json_path, **selection)
         except Exception as exc:
             print(f"\n###    ECHEC : {exc}")
             traceback.print_exc()
@@ -145,19 +287,102 @@ def process_model(model, input_dir, output_dir, annotate=True, overwrite=False,
                         "annotated_video": out_video or "", "status": "ok",
                         "stats": stats})
 
-    summary_dir = os.path.join(output_dir, model_folder)
-    os.makedirs(summary_dir, exist_ok=True)
-    summary_path = os.path.join(summary_dir, "resume_pose.json")
-    with open(summary_path, "w", encoding="utf-8") as f:
-        json.dump({"input_dir": input_dir, "backend": backend, "model": pose_model_name,
-                   "label": model_folder, "videos": results},
-                  f, indent=2, ensure_ascii=False, default=str)
+    name = f"resume_pose.w{shard[0]}.json" if shard else "resume_pose.json"
+    summary_path = write_summary(model, input_dir, output_dir, results, name,
+                                 selection=selection)
+    print(f"\n### {prefix}{model_folder} : {count_results(results)}. "
+          f"Bilan : {summary_path}")
+    return results
 
+
+def count_results(results):
     n_ok = sum(r["status"] == "ok" for r in results)
     n_fail = sum(r["status"] == "failed" for r in results)
-    print(f"\n### {model_folder} : {n_ok} traitee(s), {n_fail} echec(s), "
-          f"{len(results) - n_ok - n_fail} deja faite(s). Bilan : {summary_path}")
-    return results
+    return (f"{n_ok} traitee(s), {n_fail} echec(s), "
+            f"{len(results) - n_ok - n_fail} deja faite(s)")
+
+
+def write_summary(model, input_dir, output_dir, results, name="resume_pose.json",
+                  selection=None):
+    """Ecrit le bilan d'un modele dans <sortie>/<label>/<name>."""
+    backend, pose_model_name, model_folder = model_identity(model)
+    summary_dir = os.path.join(output_dir, model_folder)
+    os.makedirs(summary_dir, exist_ok=True)
+    summary_path = os.path.join(summary_dir, name)
+    with open(summary_path, "w", encoding="utf-8") as f:
+        json.dump({"input_dir": input_dir, "backend": backend, "model": pose_model_name,
+                   "label": model_folder,
+                   "person_selection": selection,
+                   "videos": results},
+                  f, indent=2, ensure_ascii=False, default=str)
+    return summary_path
+
+
+# ==========================================
+# WORKERS PARALLELES
+# ==========================================
+
+def _relay_output(pipe, prefix):
+    """Recopie la sortie d'un worker ligne par ligne, prefixee de son numero."""
+    for raw in iter(pipe.readline, b""):
+        line = raw.decode("utf-8", errors="replace").rstrip("\r\n")
+        if line:
+            already = line.startswith(prefix) or line.startswith(f"### {prefix}")
+            print(line if already else f"{prefix}{line}", flush=True)
+    pipe.close()
+
+
+def run_workers(n_workers, model, options):
+    """Lance `n_workers` sous-processus du meme env, chacun sur une part des videos.
+
+    Chaque worker charge son propre modele ; sa sortie est recopiee prefixee
+    [Wi]. Les bilans partiels sont fusionnes dans resume_pose.json.
+    """
+    import threading
+
+    print(f"### {n_workers} workers paralleles (python : {sys.executable})")
+    procs = []
+    for i in range(n_workers):
+        job_file = write_job_file(model, dict(options, shard=[i, n_workers], n_workers=1),
+                                  tag=f"w{i}")
+        env = dict(os.environ, BATCH_POSE_WORKER=str(i), PYTHONUNBUFFERED="1",
+                   PYTHONIOENCODING="utf-8")
+        proc = subprocess.Popen([sys.executable, os.path.abspath(__file__), "--job", job_file],
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env)
+        thread = threading.Thread(target=_relay_output, args=(proc.stdout, f"[W{i}] "),
+                                  daemon=True)
+        thread.start()
+        procs.append((i, proc, thread))
+
+    ok = True
+    for i, proc, thread in procs:
+        proc.wait()
+        thread.join()
+        if proc.returncode != 0:
+            print(f"### [ECHEC] worker {i} termine avec le code {proc.returncode}")
+            ok = False
+
+    merge_worker_summaries(model, options["output_dir"], options["input_dir"], n_workers,
+                           selection=resolve_selection(model, options))
+    return ok
+
+
+def merge_worker_summaries(model, output_dir, input_dir, n_workers, selection=None):
+    """Fusionne les resume_pose.w<i>.json des workers dans resume_pose.json."""
+    summary_dir = os.path.join(output_dir, model_identity(model)[2])
+    results = []
+    for i in range(n_workers):
+        part = os.path.join(summary_dir, f"resume_pose.w{i}.json")
+        if not os.path.exists(part):
+            print(f"### [ATTENTION] pas de bilan pour le worker {i}")
+            continue
+        with open(part, encoding="utf-8") as f:
+            results.extend(json.load(f)["videos"])
+        os.remove(part)
+    results.sort(key=lambda r: r["video"])
+    summary_path = write_summary(model, input_dir, output_dir, results, selection=selection)
+    print(f"\n### {model_identity(model)[2]} : {count_results(results)}. "
+          f"Bilan : {summary_path}")
 
 
 # ==========================================
@@ -206,20 +431,26 @@ def python_for_env(env_name):
     return None
 
 
-def run_in_env(env_name, model, job_options):
+def write_job_file(model, options, tag=""):
+    """Ecrit la description d'un travail (modele, options) en JSON temporaire."""
+    job_dir = os.path.join(tempfile.gettempdir(), "bambi_pose_jobs")
+    os.makedirs(job_dir, exist_ok=True)
+    job_file = os.path.join(job_dir,
+                            f"job_{os.getpid()}_{model.get('label', 'x')}{tag}.json")
+    with open(job_file, "w", encoding="utf-8") as f:
+        json.dump({"model": {k: v for k, v in model.items() if k != "env"},
+                   "options": options}, f)
+    return job_file
+
+
+def run_in_env(env_name, model, options):
     """Execute un modele dans un sous-processus lance avec le python de `env_name`."""
     python = python_for_env(env_name)
     if not python:
         print(f"### [IGNORE] env conda '{env_name}' introuvable sur cette machine.")
         return False
 
-    job_dir = os.path.join(tempfile.gettempdir(), "bambi_pose_jobs")
-    os.makedirs(job_dir, exist_ok=True)
-    job_file = os.path.join(job_dir, f"job_{os.getpid()}_{model.get('label', 'x')}.json")
-    with open(job_file, "w", encoding="utf-8") as f:
-        json.dump({"model": {k: v for k, v in model.items() if k != "env"},
-                   "options": job_options}, f)
-
+    job_file = write_job_file(model, options)
     print(f"### -> bascule vers l'env '{env_name}' : {python}")
     result = subprocess.run([python, os.path.abspath(__file__), "--job", job_file])
     if result.returncode != 0:
@@ -228,15 +459,59 @@ def run_in_env(env_name, model, job_options):
     return result.returncode == 0
 
 
+def run_model_here(model, options):
+    """Execute un modele dans l'env courant : en sequentiel, en workers
+    (n_workers > 1), ou la part d'un worker (options["shard"])."""
+    backend = model.get("backend", config.BACKEND)
+    module = BACKEND_MODULES.get(backend)
+    if module and not _importable(module):
+        print(f"### [IGNORE] '{module}' absent de l'env '{current_env_name()}' : "
+              f"renseigner \"env\" pour ce modele.")
+        return
+    if backend == "openpose_cmu" and not os.path.isfile(config.OPENPOSE_CMU_EXE):
+        print(f"### [IGNORE] OpenPoseDemo introuvable ({config.OPENPOSE_CMU_EXE}).")
+        return
+
+    shard = options.get("shard")
+    n_workers = int(model.get("n_workers", options.get("n_workers", 1)))
+    if not shard and n_workers > 1:
+        run_workers(n_workers, model, options)
+        return
+
+    process_model(model, input_dir=options["input_dir"], output_dir=options["output_dir"],
+                  annotate=options["annotate"], overwrite=options["overwrite"],
+                  recursive=options["recursive"], shard=tuple(shard) if shard else None,
+                  selection=resolve_selection(model, options))
+
+
+def resolve_selection(model, options):
+    """Reglages de selection d'un modele : defaut < PERSON_SELECTION < entree MODELS."""
+    return dict(DEFAULT_SELECTION, **(options.get("selection") or {}),
+                **(model.get("selection") or {}))
+
+
 def run_models(models, input_dir, output_dir, annotate=True, overwrite=False,
-               recursive=False):
-    """Enchaine les modeles de MODELS, chacun dans son env."""
+               recursive=False, n_workers=1, selection=None):
+    """Enchaine les modeles de MODELS, chacun dans son env.
+
+    n_workers > 1 : les videos d'un modele sont reparties entre autant de
+    sous-processus (surchargeable par entree de MODELS avec "n_workers").
+    """
     input_dir = os.path.abspath(input_dir)
     output_dir = os.path.abspath(output_dir)
     if not os.path.isdir(input_dir):
         raise SystemExit(f"### [ARRET] dossier d'entree introuvable : {input_dir}")
     options = dict(input_dir=input_dir, output_dir=output_dir, annotate=annotate,
-                   overwrite=overwrite, recursive=recursive)
+                   overwrite=overwrite, recursive=recursive, n_workers=n_workers,
+                   selection=selection or {})
+    for sel in [selection or {}] + [m.get("selection") or {} for m in models]:
+        unknown = set(sel) - set(DEFAULT_SELECTION)
+        if unknown:
+            raise SystemExit(f"### [ARRET] cle(s) de PERSON_SELECTION inconnue(s) : "
+                             f"{sorted(unknown)} (attendu {sorted(DEFAULT_SELECTION)})")
+        if sel.get("mode", "largest") not in PERSON_SELECTIONS:
+            raise SystemExit(f"### [ARRET] mode de selection inconnu : {sel['mode']!r} "
+                             f"(attendu {PERSON_SELECTIONS})")
 
     for index, model in enumerate(models, start=1):
         backend = model.get("backend", config.BACKEND)
@@ -244,23 +519,14 @@ def run_models(models, input_dir, output_dir, annotate=True, overwrite=False,
         label = model.get("label") or model.get("pose_model") or backend
         print(f"\n{'=' * 70}")
         print(f"### MODELE {index}/{len(models)} : {label} "
-              f"(backend {backend}, env {env or current_env_name()})")
+              f"(backend {backend}, env {env or current_env_name()}, "
+              f"{model.get('n_workers', n_workers)} worker(s))")
         print(f"{'=' * 70}")
 
         if env and env != current_env_name():
             run_in_env(env, model, options)
-            continue
-
-        module = BACKEND_MODULES.get(backend)
-        if module and not _importable(module):
-            print(f"### [IGNORE] '{module}' absent de l'env '{current_env_name()}' : "
-                  f"renseigner \"env\" pour ce modele.")
-            continue
-        if backend == "openpose_cmu" and not os.path.isfile(config.OPENPOSE_CMU_EXE):
-            print(f"### [IGNORE] OpenPoseDemo introuvable ({config.OPENPOSE_CMU_EXE}).")
-            continue
-
-        process_model(model, **options)
+        else:
+            run_model_here(model, options)
 
 
 # ==========================================
@@ -272,7 +538,7 @@ if __name__ == "__main__":
     if len(sys.argv) >= 3 and sys.argv[1] == "--job":
         with open(sys.argv[2], encoding="utf-8") as f:
             job = json.load(f)
-        process_model(job["model"], **job["options"])
+        run_model_here(job["model"], job["options"])
         sys.exit(0)
 
     # Dossiers (surchargeables en ligne de commande : script.py <entree> <sortie>)
@@ -284,6 +550,33 @@ if __name__ == "__main__":
     ANNOTATE = True       # ecrire la video annotee
     OVERWRITE = False     # retraiter les videos deja faites
     RECURSIVE = False     # inclure les sous-dossiers de INPUT_DIR
+
+    # Processus paralleles par modele (1 = sequentiel), surchargeable par entree
+    # de MODELS avec "n_workers". Chaque worker charge son propre modele et traite
+    # une part des videos. En CPU, 2 workers suffisent en general ; avec un GPU,
+    # ~3 Go de VRAM par worker RTMW-x, le gain plafonne vers 3-4 workers.
+    N_WORKERS = 1
+
+    # Personne analysee quand plusieurs sont detectees (surchargeable par entree
+    # de MODELS avec "selection": {...}, memes cles) :
+    PERSON_SELECTION = {
+        # Choix initial : "largest" = plus grande boite (comportement ENABLE),
+        # "center" = boite dont le centre est le plus proche du centre de l'image
+        "mode": "center",
+        # Avec "center" : ignore les boites plus petites que cette fraction de la
+        # plus grande (ex. 0.2 pour ecarter une personne lointaine au centre) ;
+        # 0 = aucune exclusion (si le sujet peut etre plus petit qu'un adulte)
+        "min_area_ratio": 0.0,
+        # Suivi : une fois la personne choisie, garder a chaque frame la boite qui
+        # recouvre le plus celle de la frame precedente (pas de bascule)
+        "track": True,
+        # Recouvrement (IoU) minimal avec la boite precedente ; en dessous, la
+        # frame est "pas de detection" plutot qu'une autre personne
+        "track_min_iou": 0.3,
+        # Frames perdues d'affilee avant de re-choisir par le critere initial
+        # (None = jamais)
+        "reacquire_after": 60,
+    }
 
     # Modeles 2D, lances dans l'ordre (decommenter ceux a utiliser).
     # "label" nomme le sous-dossier de sortie ; "env" est l'env conda du modele
@@ -354,5 +647,6 @@ if __name__ == "__main__":
 
     print("### DEMARRAGE")
     run_models(MODELS, INPUT_DIR, OUTPUT_DIR, annotate=ANNOTATE, overwrite=OVERWRITE,
-               recursive=RECURSIVE)
+               recursive=RECURSIVE, n_workers=N_WORKERS,
+               selection=PERSON_SELECTION)
     print("\n### TERMINE")

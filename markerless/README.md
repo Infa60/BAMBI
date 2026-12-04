@@ -20,6 +20,7 @@ OUTPUT_DIR = r"C:\chemin\vers\sortie"
 ANNOTATE = True       # ecrire la video annotee
 OVERWRITE = False     # retraiter les videos deja faites (sinon reprise automatique)
 RECURSIVE = False     # inclure les sous-dossiers (reproduits dans la sortie)
+N_WORKERS = 1         # processus paralleles par modele ("n_workers" par entree)
 
 MODELS = [
     {"backend": "mmpose", "pose_model": config.POSE_MODEL,
@@ -35,6 +36,46 @@ dossier de sortie (deux modeles ne s'ecrasent jamais), `env` est l'env conda du 
 Entrees pretes en commentaire : RTMW-x (defaut), RTMW-l, RTMPose-l, ViTPose-H, YOLO-Pose,
 MediaPipe, OpenPose (BODY_25 et portage PyTorch), Sapiens, Sapiens2. Sapiens2 lit les
 boites du JSON RTMW de la meme video : garder RTMW avant lui dans la liste.
+
+## Choix de la personne analysee
+
+Le pipeline ENABLE garde la personne dont la boite est la plus grande. Ici, le choix se
+regle avec `PERSON_SELECTION` (bloc `__main__`, surchargeable par entree de `MODELS` avec
+`"selection": {...}`), sans modifier les fichiers ENABLE : l'adaptateur remplace la
+fonction de selection a l'execution.
+
+```python
+PERSON_SELECTION = {
+    "mode": "center",          # choix initial : "center" (defaut ici) ou "largest" (ENABLE)
+    "min_area_ratio": 0.0,     # "center" : ignore les boites < cette fraction de la plus grande
+    "track": True,             # suivre la personne choisie d'une frame a l'autre
+    "track_min_iou": 0.3,      # recouvrement minimal avec la boite precedente
+    "reacquire_after": 60,     # frames perdues avant de re-choisir (None = jamais)
+}
+```
+
+- **center** : boite dont le centre est le plus proche du centre de l'image.
+- **Suivi** : a partir de la premiere detection, on garde a chaque frame la boite qui
+  recouvre le plus (IoU) celle de la frame precedente. Si aucune ne la recouvre assez, la
+  frame est ecrite sans detection (`score: 0`) plutot que de basculer sur une autre
+  personne. Apres `reacquire_after` frames perdues d'affilee, la personne est re-choisie
+  par le critere initial.
+- Le suivi est remis a zero a chaque video. Les reglages sont ecrits dans le JSON
+  (`params.person_selection`, `params.person_tracking`) et dans `resume_pose.json`.
+- MediaPipe (une seule personne) n'est pas concerne.
+
+## Workers paralleles
+
+`N_WORKERS = n` (ou `"n_workers": n` dans une entree de `MODELS`) repartit les videos d'un
+modele entre n sous-processus du meme env : le worker i traite les videos i, i+n, i+2n...
+Chaque worker charge son propre modele ; ses lignes sont prefixees `[Wi]` et la
+progression s'affiche par paliers. Les bilans partiels (`resume_pose.w<i>.json`) sont
+fusionnes dans `resume_pose.json` a la fin.
+
+- En CPU, 2 workers suffisent en general (~1-2 Go de RAM par worker RTMW-x).
+- Avec un GPU, ~3 Go de VRAM par worker RTMW-x ; le gain plafonne vers 3-4 workers.
+- Une video n'est jamais decoupee : le gain n'existe qu'avec plusieurs videos.
+- La reprise fonctionne pareil : chaque worker saute les videos dont le JSON existe.
 
 ## Lancement
 
