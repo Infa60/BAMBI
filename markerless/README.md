@@ -37,6 +37,23 @@ Entrees pretes en commentaire : RTMW-x (defaut), RTMW-l, RTMPose-l, ViTPose-H, Y
 MediaPipe, OpenPose (BODY_25 et portage PyTorch), Sapiens, Sapiens2. Sapiens2 lit les
 boites du JSON RTMW de la meme video : garder RTMW avant lui dans la liste.
 
+## Detecteur de personnes
+
+Les modeles MMPose (RTMW, ViTPose...) detectent d'abord les personnes, puis estiment la
+pose dans chaque boite. Le detecteur se choisit avec `DETECTOR` (bloc `__main__`,
+surchargeable par entree de `MODELS` avec `"detector"`) :
+
+| `DETECTOR` | AP COCO | Poids | Remarque |
+|---|---|---|---|
+| `rtmdet-m-person` | — | deja en cache | defaut ENABLE / MMPose, rapide |
+| `rtmdet-x` | 52.6 | 377 Mo | meme famille, plus grand |
+| `dino-r50` | 50.1 | 253 Mo | transformer (DINO), backbone ResNet-50 |
+| `dino-swin-l` | 57.2 | 837 Mo | le plus precis, tres lent sans GPU |
+
+Detecteurs mmdet entraines sur COCO, dont seule la classe « personne » est gardee. Les
+poids sont telecharges au premier usage (cache torch). Sans effet pour les backends autres
+que `mmpose` (un message le signale). Le detecteur utilise est ecrit dans `resume_pose.json`.
+
 ## Choix de la personne analysee
 
 Le pipeline ENABLE garde la personne dont la boite est la plus grande. Ici, le choix se

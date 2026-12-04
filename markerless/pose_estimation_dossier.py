@@ -78,6 +78,81 @@ def output_paths(video_path, input_dir, output_dir, model_folder):
 
 
 # ==========================================
+# DETECTEUR DE PERSONNES (backend mmpose)
+# ==========================================
+# Le pipeline ENABLE utilise le detecteur par defaut de MMPose (RTMDet-m
+# "person"). Les autres sont des detecteurs mmdet COCO (80 classes) dont on
+# garde la classe 0 (personne). Poids telecharges au premier usage dans le
+# cache torch (~/.cache/torch/hub/checkpoints).
+#   nom -> (config relative a mmdet/.mim/configs, poids, classes gardees, AP COCO)
+DETECTORS = {
+    "rtmdet-m-person": None,   # defaut ENABLE / MMPose
+    "rtmdet-x": (
+        "rtmdet/rtmdet_x_8xb32-300e_coco.py",
+        "https://download.openmmlab.com/mmdetection/v3.0/rtmdet/rtmdet_x_8xb32-300e_coco/"
+        "rtmdet_x_8xb32-300e_coco_20220715_230555-cc79b9ae.pth",
+        (0,), 52.6),
+    "dino-r50": (
+        "dino/dino-4scale_r50_improved_8xb2-12e_coco.py",
+        "https://download.openmmlab.com/mmdetection/v3.0/dino/"
+        "dino-4scale_r50_improved_8xb2-12e_coco/"
+        "dino-4scale_r50_improved_8xb2-12e_coco_20230818_162607-6f47a913.pth",
+        (0,), 50.1),
+    "dino-swin-l": (
+        "dino/dino-5scale_swin-l_8xb2-12e_coco.py",
+        "https://download.openmmlab.com/mmdetection/v3.0/dino/"
+        "dino-5scale_swin-l_8xb2-12e_coco/"
+        "dino-5scale_swin-l_8xb2-12e_coco_20230228_072924-a654145f.pth",
+        (0,), 57.2),
+}
+DEFAULT_DETECTOR = "rtmdet-m-person"
+
+
+def load_mmpose_with_detector(pose_model_name, detector):
+    """Backend MMPose ENABLE dont le detecteur est remplace par `detector`.
+
+    Construit le MMPoseInferencer directement (le backend ENABLE ne transmet
+    pas les poids ni la classe du detecteur) ; le reste du backend (infer) est
+    celui d'ENABLE.
+    """
+    from backends.loading import describe_hardware
+    from backends.mmpose_backend import MMPoseBackend
+    from mmengine.utils import get_installed_path
+    from mmpose.apis import MMPoseInferencer
+
+    det_config, det_weights, cat_ids, _ = DETECTORS[detector]
+    det_config = os.path.join(get_installed_path("mmdet"), ".mim", "configs", det_config)
+    if not os.path.isfile(det_config):
+        raise FileNotFoundError(f"config du detecteur introuvable : {det_config}")
+
+    describe_hardware()
+    print(f"### Chargement du modele de pose : {pose_model_name}")
+    print(f"###   detecteur : {detector} ({os.path.basename(det_config)})")
+    backend = MMPoseBackend.__new__(MMPoseBackend)
+    backend.pose_model = pose_model_name
+    kwargs = dict(pose2d=pose_model_name, det_model=det_config, det_weights=det_weights,
+                  det_cat_ids=cat_ids)
+    if config.DEVICE:
+        kwargs["device"] = config.DEVICE
+    backend.inferencer = MMPoseInferencer(**kwargs)
+    backend._report_device()
+    return backend
+
+
+def load_model_entry(backend, pose_model_name, detector):
+    """Charge le modele 2D d'une entree de MODELS (detecteur eventuel inclus)."""
+    from backends.loading import load_pose_model
+
+    if detector in (None, DEFAULT_DETECTOR):
+        return load_pose_model(pose_model_name, backend=backend)
+    if backend != "mmpose":
+        print(f"### [ATTENTION] detecteur '{detector}' ignore : seul le backend mmpose "
+              f"le prend en charge (backend '{backend}').")
+        return load_pose_model(pose_model_name, backend=backend)
+    return load_mmpose_with_detector(pose_model_name, detector)
+
+
+# ==========================================
 # SELECTION DE LA PERSONNE
 # ==========================================
 # Le pipeline ENABLE garde la personne dont la boite est la plus grande
@@ -217,7 +292,6 @@ def process_model(model, input_dir, output_dir, annotate=True, overwrite=False,
     videos d'indices i, i+n, i+2n... ; son bilan va dans resume_pose.w<i>.json
     (fusionne ensuite par run_workers).
     """
-    from backends.loading import load_pose_model
     from pose2d.extractor import extract_video
 
     backend, pose_model_name, model_folder = model_identity(model)
@@ -249,7 +323,7 @@ def process_model(model, input_dir, output_dir, annotate=True, overwrite=False,
             continue
 
         if pose_model is None:
-            pose_model = load_pose_model(pose_model_name, backend=backend)
+            pose_model = load_model_entry(backend, pose_model_name, model.get("detector"))
 
         # Backends qui reutilisent les boites d'un autre modele (Sapiens2 avec
         # SAPIENS2_DETECTOR = "json:<label>") : JSON de ce label, meme video.
@@ -312,6 +386,7 @@ def write_summary(model, input_dir, output_dir, results, name="resume_pose.json"
     with open(summary_path, "w", encoding="utf-8") as f:
         json.dump({"input_dir": input_dir, "backend": backend, "model": pose_model_name,
                    "label": model_folder,
+                   "detector": model.get("detector") or DEFAULT_DETECTOR,
                    "person_selection": selection,
                    "videos": results},
                   f, indent=2, ensure_ascii=False, default=str)
@@ -491,7 +566,7 @@ def resolve_selection(model, options):
 
 
 def run_models(models, input_dir, output_dir, annotate=True, overwrite=False,
-               recursive=False, n_workers=1, selection=None):
+               recursive=False, n_workers=1, selection=None, detector=None):
     """Enchaine les modeles de MODELS, chacun dans son env.
 
     n_workers > 1 : les videos d'un modele sont reparties entre autant de
@@ -513,13 +588,22 @@ def run_models(models, input_dir, output_dir, annotate=True, overwrite=False,
             raise SystemExit(f"### [ARRET] mode de selection inconnu : {sel['mode']!r} "
                              f"(attendu {PERSON_SELECTIONS})")
 
+    for model in models:
+        name = model.get("detector", detector)
+        if name is not None and name not in DETECTORS:
+            raise SystemExit(f"### [ARRET] detecteur inconnu : {name!r} "
+                             f"(attendu {sorted(DETECTORS)})")
+
     for index, model in enumerate(models, start=1):
+        # Detecteur porte par l'entree (transmis aux sous-processus et workers)
+        model = dict(model, detector=model.get("detector", detector) or DEFAULT_DETECTOR)
         backend = model.get("backend", config.BACKEND)
         env = model.get("env")
         label = model.get("label") or model.get("pose_model") or backend
         print(f"\n{'=' * 70}")
         print(f"### MODELE {index}/{len(models)} : {label} "
               f"(backend {backend}, env {env or current_env_name()}, "
+              f"detecteur {model['detector']}, "
               f"{model.get('n_workers', n_workers)} worker(s))")
         print(f"{'=' * 70}")
 
@@ -556,6 +640,14 @@ if __name__ == "__main__":
     # une part des videos. En CPU, 2 workers suffisent en general ; avec un GPU,
     # ~3 Go de VRAM par worker RTMW-x, le gain plafonne vers 3-4 workers.
     N_WORKERS = 1
+
+    # Detecteur de personnes des modeles mmpose (surchargeable par entree de
+    # MODELS avec "detector"). AP COCO / poids / vitesse :
+    #   "rtmdet-m-person" -> defaut ENABLE, rapide
+    #   "rtmdet-x"        -> AP 52.6, 377 Mo, ~2-3x plus lent que rtmdet-m
+    #   "dino-r50"        -> AP 50.1, 253 Mo, transformer : plus robuste aux occlusions
+    #   "dino-swin-l"     -> AP 57.2, 837 Mo, le meilleur, tres lent sans GPU
+    DETECTOR = "rtmdet-x"
 
     # Personne analysee quand plusieurs sont detectees (surchargeable par entree
     # de MODELS avec "selection": {...}, memes cles) :
@@ -648,5 +740,5 @@ if __name__ == "__main__":
     print("### DEMARRAGE")
     run_models(MODELS, INPUT_DIR, OUTPUT_DIR, annotate=ANNOTATE, overwrite=OVERWRITE,
                recursive=RECURSIVE, n_workers=N_WORKERS,
-               selection=PERSON_SELECTION)
+               selection=PERSON_SELECTION, detector=DETECTOR)
     print("\n### TERMINE")
