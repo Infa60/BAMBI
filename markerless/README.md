@@ -54,6 +54,26 @@ Detecteurs mmdet entraines sur COCO, dont seule la classe « personne » est gar
 poids sont telecharges au premier usage (cache torch). Sans effet pour les backends autres
 que `mmpose` (un message le signale). Le detecteur utilise est ecrit dans `resume_pose.json`.
 
+### Sapiens2 avec un de ces detecteurs
+
+Sapiens2 n'a pas de detecteur propre : il relit, frame par frame, la boite de la personne
+deja choisie (critere centre + suivi) dans le JSON d'un modele `mmpose` lance **avant lui**.
+Pour donner a Sapiens2 les boites de DINO, on met donc RTMW avec ce detecteur juste avant :
+
+```python
+DETECTOR = "dino-swin-l"
+MODELS = [
+    {"backend": "mmpose", "pose_model": config.POSE_MODEL,
+     "label": config.POSE_MODEL_LABEL, "env": "MMPose_PhD"},          # boites DINO
+    {"backend": "sapiens2", "pose_model": config.SAPIENS2_0_4b_MODEL,
+     "label": "sapiens2-0.4b", "env": "Sapiens2"},                    # relit ces boites
+]
+```
+
+`"boxes_from": "<label>"` dans l'entree Sapiens2 choisit le modele dont lire les boites ;
+par defaut, c'est le dernier modele `mmpose` de la liste. Si son JSON manque pour une
+video, la video est ignoree avec un message (le modele n'est pas charge pour rien).
+
 ## Choix de la personne analysee
 
 Le pipeline ENABLE garde la personne dont la boite est la plus grande. Ici, le choix se

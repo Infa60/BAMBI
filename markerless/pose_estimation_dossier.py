@@ -139,10 +139,29 @@ def load_mmpose_with_detector(pose_model_name, detector):
     return backend
 
 
-def load_model_entry(backend, pose_model_name, detector):
+def reference_label_of(model):
+    """Label du modele dont l'entree reutilise les boites (Sapiens2), sinon None.
+
+    "boxes_from" de l'entree, sinon SAPIENS2_DETECTOR = "json:<label>" de config.py.
+    """
+    if model.get("backend", config.BACKEND) != "sapiens2":
+        return None
+    if model.get("boxes_from"):
+        return model["boxes_from"]
+    spec = str(config.SAPIENS2_DETECTOR or "")
+    return spec[5:] if spec.lower().startswith("json:") else None
+
+
+def load_model_entry(backend, pose_model_name, detector, boxes_from=None):
     """Charge le modele 2D d'une entree de MODELS (detecteur eventuel inclus)."""
     from backends.loading import load_pose_model
 
+    if backend == "sapiens2":
+        # Pas de detecteur propre : boites lues dans le JSON d'un autre modele
+        from backends.sapiens2_backend import Sapiens2Backend
+
+        return Sapiens2Backend(model_id=pose_model_name,
+                               detector=f"json:{boxes_from}" if boxes_from else None)
     if detector in (None, DEFAULT_DETECTOR):
         return load_pose_model(pose_model_name, backend=backend)
     if backend != "mmpose":
@@ -310,6 +329,9 @@ def process_model(model, input_dir, output_dir, annotate=True, overwrite=False,
     if not videos:
         return []
 
+    # Sapiens2 : boites lues dans le JSON d'un autre modele, meme video
+    ref_label = reference_label_of(model)
+
     pose_model = None   # charge seulement s'il reste une video a traiter
     results = []
     for idx, video_path in enumerate(videos, start=1):
@@ -322,16 +344,19 @@ def process_model(model, input_dir, output_dir, annotate=True, overwrite=False,
             results.append({"video": video_path, "json": json_path, "status": "skipped"})
             continue
 
-        if pose_model is None:
-            pose_model = load_model_entry(backend, pose_model_name, model.get("detector"))
-
-        # Backends qui reutilisent les boites d'un autre modele (Sapiens2 avec
-        # SAPIENS2_DETECTOR = "json:<label>") : JSON de ce label, meme video.
         reference_json = None
-        reference_label = getattr(pose_model, "reference_label", None)
-        if reference_label:
-            reference_json = output_paths(video_path, input_dir, output_dir,
-                                          reference_label)[0]
+        if ref_label:
+            reference_json = output_paths(video_path, input_dir, output_dir, ref_label)[0]
+            if not os.path.exists(reference_json):
+                msg = (f"pas de boites : JSON '{ref_label}' absent ({reference_json}). "
+                       f"Placer le modele '{ref_label}' avant celui-ci dans MODELS.")
+                print(f"### {header} -> IGNOREE, {msg}")
+                results.append({"video": video_path, "status": "failed", "error": msg})
+                continue
+
+        if pose_model is None:
+            pose_model = load_model_entry(backend, pose_model_name, model.get("detector"),
+                                          boxes_from=ref_label)
 
         print(f"### {header} -> TRAITEMENT")
         os.makedirs(os.path.dirname(json_path), exist_ok=True)
@@ -594,16 +619,23 @@ def run_models(models, input_dir, output_dir, annotate=True, overwrite=False,
             raise SystemExit(f"### [ARRET] detecteur inconnu : {name!r} "
                              f"(attendu {sorted(DETECTORS)})")
 
+    last_mmpose_label = None
     for index, model in enumerate(models, start=1):
         # Detecteur porte par l'entree (transmis aux sous-processus et workers)
         model = dict(model, detector=model.get("detector", detector) or DEFAULT_DETECTOR)
         backend = model.get("backend", config.BACKEND)
+        # Sapiens2 sans "boxes_from" : boites du dernier modele mmpose de la liste
+        if backend == "sapiens2" and not model.get("boxes_from") and last_mmpose_label:
+            model["boxes_from"] = last_mmpose_label
+        if backend == "mmpose":
+            last_mmpose_label = model_identity(model)[2]
         env = model.get("env")
         label = model.get("label") or model.get("pose_model") or backend
+        boxes = (f"boites du JSON '{reference_label_of(model)}'" if backend == "sapiens2"
+                 else f"detecteur {model['detector']}")
         print(f"\n{'=' * 70}")
         print(f"### MODELE {index}/{len(models)} : {label} "
-              f"(backend {backend}, env {env or current_env_name()}, "
-              f"detecteur {model['detector']}, "
+              f"(backend {backend}, env {env or current_env_name()}, {boxes}, "
               f"{model.get('n_workers', n_workers)} worker(s))")
         print(f"{'=' * 70}")
 
@@ -729,11 +761,15 @@ if __name__ == "__main__":
         #     "label": "sapiens-0.6b",
         #     "env": "MMPose_PhD",
         # },
-        # {   # Sapiens2 : lit les boites du JSON RTMW (lancer RTMW avant)
+        # {   # Sapiens2 : pas de detecteur propre, il relit les boites (personne
+        #     # deja choisie) du JSON d'un modele mmpose place AVANT lui dans la
+        #     # liste ; "boxes_from" = label de ce modele (defaut : le dernier
+        #     # modele mmpose de la liste)
         #     "backend": "sapiens2",
         #     "pose_model": config.SAPIENS2_0_4b_MODEL,
         #     "label": "sapiens2-0.4b",
         #     "env": "Sapiens2",
+        #     # "boxes_from": "rtmw-x-wholebody",
         # },
     ]
 
