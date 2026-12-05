@@ -288,12 +288,408 @@ def tag_person_selection(json_path, mode, min_area_ratio, track, track_min_iou,
 
 
 # ==========================================
+# BOITES CALCULEES SUR TOUTE LA VIDEO (2 passes)
+# ==========================================
+# Passe 1 (env mmdet) : le detecteur tourne seul sur toutes les frames ; toutes
+# les boites sont gardees, reliees en pistes (une piste = une personne), puis la
+# piste du sujet est choisie sur l'ENSEMBLE de la video (la plus centrale en
+# mediane, et non a la premiere frame). Les trous de detection de cette piste
+# sont combles par interpolation. Resultat : <sortie>/_boites-<detecteur>/<id>.json
+# Passe 2 : les modeles de pose (mmpose, sapiens2) estiment la pose uniquement
+# dans ces boites ; aucune autre personne n'est jamais traitee.
+
+BOX_BACKENDS = ("mmpose", "sapiens2")   # modeles top-down pouvant recevoir les boites
+
+# Reglages par defaut (cles de BOXES dans le bloc __main__)
+DEFAULT_BOXES = {"enabled": False, "env": "MMPose_PhD", "fill_gaps": 30,
+                 "link_iou": 0.3, "link_max_gap": 30, "max_area_change": 2.0,
+                 "min_coverage": 0.1}
+# Reglages qui ne changent que le choix de piste (recalcul sans redetection)
+_TRACK_KEYS = ("fill_gaps", "link_iou", "link_max_gap", "max_area_change", "min_coverage")
+
+
+def boxes_label(detector):
+    return f"_boites-{detector}"
+
+
+def detector_spec(detector):
+    """(config, poids, classes) mmdet d'un detecteur de DETECTORS."""
+    if DETECTORS.get(detector) is None:   # defaut MMPose (RTMDet-m personne)
+        from mmpose.apis.inferencers.utils.default_det_models import default_det_models
+
+        spec = default_det_models["human"]
+        return spec["model"], spec["weights"], tuple(spec["cat_ids"])
+    from mmengine.utils import get_installed_path
+
+    det_config, det_weights, cat_ids, _ = DETECTORS[detector]
+    return (os.path.join(get_installed_path("mmdet"), ".mim", "configs", det_config),
+            det_weights, cat_ids)
+
+
+def _nms(dets, thr):
+    """NMS glouton sur [[x1, y1, x2, y2, score], ...] ; indices gardes."""
+    order = sorted(range(len(dets)), key=lambda i: -dets[i][4])
+    keep = []
+    for i in order:
+        if all(_iou(dets[i], dets[k]) <= thr for k in keep):
+            keep.append(i)
+    return keep
+
+
+def _area(b):
+    return max(0.0, b[2] - b[0]) * max(0.0, b[3] - b[1])
+
+
+def _similar(a, b, min_iou, max_area_change):
+    """Meme personne ? recouvrement suffisant et taille comparable."""
+    area_a, area_b = _area(a), _area(b)
+    if area_a <= 0 or area_b <= 0:
+        return False
+    ratio = max(area_a, area_b) / min(area_a, area_b)
+    return ratio <= max_area_change and _iou(a, b) >= min_iou
+
+
+def link_tracks(detections, link_iou=0.3, link_max_gap=30, max_area_change=2.0):
+    """Relie les boites frame a frame en pistes.
+
+    detections : par frame, liste de [x1, y1, x2, y2, score].
+    Retourne une liste de pistes {frame_index: boite}. Une boite prolonge la
+    piste dont la derniere boite (vue il y a <= link_max_gap frames) lui
+    ressemble le plus (IoU >= link_iou, aire dans un rapport <= max_area_change).
+    """
+    tracks = []      # dicts {frame: box}
+    last = []        # (frame, box) de la derniere boite de chaque piste
+    for f, dets in enumerate(detections):
+        pairs = []
+        for t, (lf, lb) in enumerate(last):
+            if f - lf - 1 > link_max_gap:
+                continue
+            for d, box in enumerate(dets):
+                if _similar(lb, box, link_iou, max_area_change):
+                    pairs.append((_iou(lb, box), t, d))
+        used_t, used_d = set(), set()
+        for _, t, d in sorted(pairs, reverse=True):
+            if t in used_t or d in used_d:
+                continue
+            used_t.add(t)
+            used_d.add(d)
+            tracks[t][f] = list(dets[d][:4])
+            last[t] = (f, dets[d][:4])
+        for d, box in enumerate(dets):
+            if d not in used_d:
+                tracks.append({f: list(box[:4])})
+                last.append((f, box[:4]))
+    return tracks
+
+
+def _median_box(track):
+    import numpy as np
+
+    return list(np.median(np.array(list(track.values())), axis=0))
+
+
+def choose_target(detections, width, height, mode="center", min_area_ratio=0.0,
+                  link_iou=0.3, link_max_gap=30, max_area_change=2.0, min_coverage=0.1,
+                  fill_gaps=30, **_):
+    """Boite du sujet a chaque frame, choisie sur toute la video.
+
+    1. pistes (link_tracks) ;
+    2. pistes candidates : presentes sur >= min_coverage des frames ou une
+       personne est detectee (toutes s'il n'y en a aucune) ;
+    3. sujet = piste la plus centrale (distance mediane de son centre au centre
+       de l'image, mode "center") ou la plus grande (aire mediane, "largest") ;
+    4. les autres morceaux de la meme personne (piste coupee par une longue
+       absence) sont recolles : pas de frame en commun avec le sujet, et boite
+       semblable a la boite du sujet la plus proche dans le temps ;
+    5. trous de <= fill_gaps frames combles par interpolation lineaire
+       (None = sans limite, 0 = aucun) ; avant la premiere et apres la derniere
+       boite, rien n'est invente.
+
+    Retourne (boites par frame ou None, source par frame, infos).
+    """
+    import numpy as np
+
+    n_frames = len(detections)
+    tracks = link_tracks(detections, link_iou, link_max_gap, max_area_change)
+    info = {"n_tracks": len(tracks), "chosen_tracks": []}
+    boxes = [None] * n_frames
+    sources = [None] * n_frames
+    if not tracks:
+        info.update(n_detected=0, n_interpolated=0, n_missing=n_frames)
+        return boxes, sources, info
+
+    n_with_person = sum(1 for d in detections if d) or 1
+    candidates = [t for t in tracks if len(t) >= min_coverage * n_with_person] or tracks
+    medians = [_median_box(t) for t in candidates]
+    areas = [_area(m) for m in medians]
+    if mode == "largest":
+        main = int(np.argmax(areas))
+    else:
+        diag = np.hypot(width, height) / 2 or 1.0
+        scores = []
+        for t, area in zip(candidates, areas):
+            if area < min_area_ratio * max(areas):
+                scores.append(np.inf)
+                continue
+            dist = [np.hypot((b[0] + b[2]) / 2 - width / 2, (b[1] + b[3]) / 2 - height / 2)
+                    for b in t.values()]
+            scores.append(float(np.median(dist)) / diag)
+        main = int(np.argmin(scores))
+
+    chosen = dict(candidates[main])
+    info["chosen_tracks"].append(_track_info(candidates[main], n_frames))
+
+    # Recollage des morceaux de la meme personne
+    for t in sorted((t for t in tracks if t is not candidates[main]), key=len, reverse=True):
+        if any(f in chosen for f in t):
+            continue
+        known = sorted(chosen)
+        first, last_f = min(t), max(t)
+        before = [f for f in known if f < first]
+        after = [f for f in known if f > last_f]
+        ok = ((before and _similar(chosen[before[-1]], t[first], link_iou, max_area_change))
+              or (after and _similar(chosen[after[0]], t[last_f], link_iou, max_area_change)))
+        if ok:
+            chosen.update(t)
+            info["chosen_tracks"].append(_track_info(t, n_frames))
+
+    for f, box in chosen.items():
+        boxes[f], sources[f] = box, "detected"
+
+    # Interpolation des trous
+    known = sorted(chosen)
+    for a, b in zip(known, known[1:]):
+        gap = b - a - 1
+        if gap <= 0 or (fill_gaps is not None and gap > fill_gaps):
+            continue
+        for f in range(a + 1, b):
+            w = (f - a) / (b - a)
+            boxes[f] = [(1 - w) * u + w * v for u, v in zip(chosen[a], chosen[b])]
+            sources[f] = "interpolated"
+
+    info.update(n_detected=sum(s == "detected" for s in sources),
+                n_interpolated=sum(s == "interpolated" for s in sources),
+                n_missing=sum(s is None for s in sources))
+    return boxes, sources, info
+
+
+def _track_info(track, n_frames):
+    return {"first_frame": min(track), "last_frame": max(track), "n_frames": len(track),
+            "coverage": round(len(track) / n_frames, 4) if n_frames else 0,
+            "median_box": [round(float(v), 1) for v in _median_box(track)]}
+
+
+def build_boxes_payload(base, detections, selection, boxes_cfg):
+    """Choix du sujet + JSON de boites (format lu par Sapiens2 : snapshots[].bbox)."""
+    params = {k: boxes_cfg[k] for k in _TRACK_KEYS}
+    params.update(mode=selection["mode"], min_area_ratio=selection["min_area_ratio"])
+    boxes, sources, info = choose_target(detections, base["screen_width"],
+                                         base["screen_height"], **params)
+    snapshots = [{"frame_index": f,
+                  "bbox": [round(float(v), 2) for v in box] if box else None,
+                  "bbox_source": src, "n_persons_detected": len(detections[f])}
+                 for f, (box, src) in enumerate(zip(boxes, sources))]
+    return dict(base, params=params, target=info, snapshots=snapshots,
+                detections=detections)
+
+
+def process_boxes(model, input_dir, output_dir, overwrite=False, recursive=False,
+                  shard=None, selection=None, boxes_cfg=None):
+    """Passe 1 : detection sur toutes les frames + choix du sujet, par video."""
+    import cv2
+    import numpy as np
+    from mmdet.apis import DetInferencer
+    from pose2d.extractor import _clahe, _progress
+
+    selection = dict(DEFAULT_SELECTION, **(selection or {}))
+    boxes_cfg = dict(DEFAULT_BOXES, **(boxes_cfg or {}))
+    detector, label = model["detector"], model["label"]
+    prefix = _log_prefix()
+
+    videos = list_videos(input_dir, recursive)
+    if shard:
+        videos = videos[shard[0]::shard[1]]
+    print(f"### {prefix}{len(videos)} video(s) : boites du sujet ({detector})")
+
+    inferencer, cat_ids = None, None
+    results = []
+    for idx, video_path in enumerate(videos, start=1):
+        json_path = output_paths(video_path, input_dir, output_dir, label)[0]
+        header = f"{prefix}[{idx}/{len(videos)}] {os.path.relpath(video_path, input_dir)}"
+        started = time.time()
+        try:
+            if os.path.exists(json_path) and not overwrite:
+                with open(json_path) as f:
+                    old = json.load(f)
+                new = build_boxes_payload(
+                    {k: v for k, v in old.items()
+                     if k not in ("params", "target", "snapshots", "detections")},
+                    old["detections"], selection, boxes_cfg)
+                if new["params"] == old.get("params"):
+                    print(f"### {header} -> DEJA TRAITE")
+                    results.append({"video": video_path, "json": json_path,
+                                    "status": "skipped"})
+                    continue
+                print(f"### {header} -> reglages changes : nouveau choix du sujet "
+                      f"(detections reutilisees)")
+                payload = new
+            else:
+                if inferencer is None:
+                    det_config, det_weights, cat_ids = detector_spec(detector)
+                    print(f"### Chargement du detecteur : {detector} "
+                          f"({os.path.basename(det_config)})")
+                    inferencer = DetInferencer(model=det_config, weights=det_weights,
+                                               device=config.DEVICE or None,
+                                               show_progress=False)
+                print(f"### {header} -> DETECTION")
+                cap = cv2.VideoCapture(video_path)
+                if not cap.isOpened():
+                    raise IOError(f"Video illisible : {video_path}")
+                cap.set(cv2.CAP_PROP_ORIENTATION_AUTO, 1)
+                total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+                base = {"source_video": video_path, "detector": detector,
+                        "screen_width": int(cap.get(cv2.CAP_PROP_FRAME_WIDTH)),
+                        "screen_height": int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT)),
+                        "fps": cap.get(cv2.CAP_PROP_FPS) or 30.0,
+                        "bbox_thr": config.BBOX_THR, "nms_thr": config.NMS_THR,
+                        "use_clahe": config.USE_CLAHE}
+                detections = []
+                while True:
+                    ret, frame = cap.read()
+                    if not ret:
+                        break
+                    _progress(len(detections), total, started)
+                    image = _clahe(frame) if config.USE_CLAHE else frame
+                    inst = inferencer(image, return_datasamples=True)["predictions"][0]
+                    inst = inst.pred_instances.cpu().numpy()
+                    keep = np.isin(inst.labels, cat_ids) & (inst.scores > config.BBOX_THR)
+                    dets = [[round(float(v), 2) for v in b] + [round(float(s), 4)]
+                            for b, s in zip(inst.bboxes[keep], inst.scores[keep])]
+                    detections.append([dets[i] for i in _nms(dets, config.NMS_THR)])
+                cap.release()
+                sys.stdout.write("\r" + " " * 70 + "\r")
+                base["n_frames"] = len(detections)
+                payload = build_boxes_payload(base, detections, selection, boxes_cfg)
+
+            os.makedirs(os.path.dirname(json_path), exist_ok=True)
+            with open(json_path, "w") as f:
+                json.dump(payload, f)
+        except Exception as exc:
+            print(f"\n###    ECHEC : {exc}")
+            traceback.print_exc()
+            results.append({"video": video_path, "status": "failed", "error": str(exc)})
+            continue
+
+        target = payload["target"]
+        n = payload["n_frames"] or 1
+        print(f"###    OK : {payload['n_frames']} frames, {target['n_tracks']} piste(s), "
+              f"sujet detecte {target['n_detected'] / n * 100:.1f}% + interpole "
+              f"{target['n_interpolated'] / n * 100:.1f}%, sans boite "
+              f"{target['n_missing'] / n * 100:.1f}% ({time.time() - started:.0f} s)")
+        results.append({"video": video_path, "json": json_path, "status": "ok",
+                        "stats": target})
+
+    name = f"resume_pose.w{shard[0]}.json" if shard else "resume_pose.json"
+    summary_path = write_summary(model, input_dir, output_dir, results, name,
+                                 selection=dict(selection, boxes=boxes_cfg))
+    print(f"\n### {prefix}{label} : {count_results(results)}. Bilan : {summary_path}")
+    return results
+
+
+class FixedBoxMMPose(object):
+    """Modele MMPose sans detecteur : pose estimee dans la boite du sujet lue,
+    frame par frame, dans le JSON de boites (meme interface que les backends)."""
+
+    name = "mmpose"
+
+    def __init__(self, pose_model_name):
+        from backends.loading import describe_hardware
+        from mmpose.apis import MMPoseInferencer
+
+        describe_hardware()
+        print(f"### Chargement du modele de pose : {pose_model_name} "
+              f"(boites du sujet pre-calculees, sans detecteur)")
+        kwargs = dict(pose2d=pose_model_name, det_model="whole_image")
+        if config.DEVICE:
+            kwargs["device"] = config.DEVICE
+        self.model = MMPoseInferencer(**kwargs).inferencer.model
+        self.boxes, self.frame_index = None, 0
+
+    def begin_video(self, reference_json):
+        with open(reference_json) as f:
+            self.boxes = [s.get("bbox") for s in json.load(f)["snapshots"]]
+        self.frame_index = 0
+
+    def infer(self, frame, bbox_thr=None, nms_thr=None):
+        import numpy as np
+        from mmpose.apis import inference_topdown
+
+        box = (self.boxes[self.frame_index] if self.frame_index < len(self.boxes)
+               else None)
+        self.frame_index += 1
+        if not box:
+            return []
+        inst = inference_topdown(self.model, frame, np.array([box], dtype=float))[0]
+        inst = inst.pred_instances
+        return [{"bbox": [list(box)], "keypoints": np.asarray(inst.keypoints)[0].tolist(),
+                 "keypoint_scores": np.asarray(inst.keypoint_scores)[0].tolist()}]
+
+
+def boxes_changed(json_path, boxes_json):
+    """True si le JSON de pose a ete fait avec d'autres boites que boxes_json
+    (reglages de BOXES modifies depuis) : la video est alors retraitee."""
+    if not os.path.exists(boxes_json):
+        return False
+    try:
+        with open(json_path) as f:
+            used = json.load(f).get("params", {}).get("boxes")
+        with open(boxes_json) as f:
+            current = json.load(f)["params"]
+    except Exception:
+        return True
+    if not used:
+        return True
+    changed = {k: v for k, v in used.items() if k not in ("detector", "json")} != current
+    if changed:
+        print(f"### {os.path.basename(json_path)} : boites du sujet modifiees -> retraitement")
+    return changed
+
+
+def tag_boxes(json_path, boxes_json):
+    """Recopie dans le JSON de pose la source de chaque boite et le nombre de
+    personnes detectees (la passe 2 ne voit que le sujet)."""
+    if not os.path.exists(json_path):
+        return
+    with open(boxes_json) as f:
+        boxes = json.load(f)
+    with open(json_path) as f:
+        payload = json.load(f)
+    ref = boxes["snapshots"]
+    for snap in payload.get("snapshots", []):
+        i = snap["frame_index"]
+        if i < len(ref):
+            snap["bbox_source"] = ref[i]["bbox_source"]
+            snap["n_persons_detected"] = ref[i]["n_persons_detected"]
+    params = payload.setdefault("params", {})
+    params["person_selection"] = ("video_track_closest_to_image_center"
+                                  if boxes["params"]["mode"] == "center"
+                                  else "video_track_largest_bbox")
+    params["person_tracking"] = None
+    params["boxes"] = dict(boxes["params"], detector=boxes["detector"],
+                           json=os.path.abspath(boxes_json))
+    with open(json_path, "w") as f:
+        json.dump(payload, f)
+
+
+# ==========================================
 # TRAITEMENT D'UN MODELE (dans le bon env)
 # ==========================================
 
 def model_identity(model):
     """(backend, nom du modele 2D, dossier de sortie) d'une entree de MODELS."""
     backend = model.get("backend", config.BACKEND)
+    if backend == "boxes":   # passe 1 : boites du sujet
+        return backend, model["detector"], model["label"]
     pose_model_name = model.get("pose_model") or config.default_pose_model(backend)
     return backend, pose_model_name, config.model_folder_name(pose_model_name,
                                                                label=model.get("label"))
@@ -316,7 +712,13 @@ def process_model(model, input_dir, output_dir, annotate=True, overwrite=False,
     backend, pose_model_name, model_folder = model_identity(model)
     prefix = _log_prefix()
     selection = dict(DEFAULT_SELECTION, **(selection or {}))
-    install_person_selection(**selection)
+    # Boites du sujet pre-calculees (passe 1) : une seule boite par frame, la
+    # selection est deja faite
+    box_label = model.get("boxes_label")
+    if box_label:
+        install_person_selection("largest", track=False)
+    else:
+        install_person_selection(**selection)
 
     videos = list_videos(input_dir, recursive)
     if shard:
@@ -329,8 +731,9 @@ def process_model(model, input_dir, output_dir, annotate=True, overwrite=False,
     if not videos:
         return []
 
-    # Sapiens2 : boites lues dans le JSON d'un autre modele, meme video
-    ref_label = reference_label_of(model)
+    # Boites lues dans le JSON de la passe 1, ou (Sapiens2 sans passe 1) dans
+    # le JSON d'un autre modele, meme video
+    ref_label = box_label or reference_label_of(model)
 
     pose_model = None   # charge seulement s'il reste une video a traiter
     results = []
@@ -339,7 +742,9 @@ def process_model(model, input_dir, output_dir, annotate=True, overwrite=False,
                                                  model_folder)
         header = f"{prefix}[{idx}/{len(videos)}] {os.path.relpath(video_path, input_dir)}"
 
-        if os.path.exists(json_path) and not overwrite:
+        if (os.path.exists(json_path) and not overwrite
+                and not (box_label and boxes_changed(json_path, output_paths(
+                    video_path, input_dir, output_dir, box_label)[0]))):
             print(f"### {header} -> DEJA TRAITE")
             results.append({"video": video_path, "json": json_path, "status": "skipped"})
             continue
@@ -349,14 +754,19 @@ def process_model(model, input_dir, output_dir, annotate=True, overwrite=False,
             reference_json = output_paths(video_path, input_dir, output_dir, ref_label)[0]
             if not os.path.exists(reference_json):
                 msg = (f"pas de boites : JSON '{ref_label}' absent ({reference_json}). "
-                       f"Placer le modele '{ref_label}' avant celui-ci dans MODELS.")
+                       + ("La passe de boites a echoue ou n'a pas tourne (env "
+                          "BOXES['env'] ?)." if box_label else
+                          f"Placer le modele '{ref_label}' avant celui-ci dans MODELS."))
                 print(f"### {header} -> IGNOREE, {msg}")
                 results.append({"video": video_path, "status": "failed", "error": msg})
                 continue
 
         if pose_model is None:
-            pose_model = load_model_entry(backend, pose_model_name, model.get("detector"),
-                                          boxes_from=ref_label)
+            if box_label and backend == "mmpose":
+                pose_model = FixedBoxMMPose(pose_model_name)
+            else:
+                pose_model = load_model_entry(backend, pose_model_name,
+                                              model.get("detector"), boxes_from=ref_label)
 
         print(f"### {header} -> TRAITEMENT")
         os.makedirs(os.path.dirname(json_path), exist_ok=True)
@@ -372,7 +782,10 @@ def process_model(model, input_dir, output_dir, annotate=True, overwrite=False,
                                       pose_model=pose_model, annotated_path=out_video,
                                       model_name=pose_model_name,
                                       reference_json=reference_json)
-                tag_person_selection(json_path, **selection)
+                if box_label:
+                    tag_boxes(json_path, reference_json)
+                else:
+                    tag_person_selection(json_path, **selection)
         except Exception as exc:
             print(f"\n###    ECHEC : {exc}")
             traceback.print_exc()
@@ -428,7 +841,12 @@ def _relay_output(pipe, prefix):
         line = raw.decode("utf-8", errors="replace").rstrip("\r\n")
         if line:
             already = line.startswith(prefix) or line.startswith(f"### {prefix}")
-            print(line if already else f"{prefix}{line}", flush=True)
+            line = line if already else f"{prefix}{line}"
+            try:
+                print(line, flush=True)
+            except UnicodeEncodeError:   # console non unicode (barres de progression)
+                enc = sys.stdout.encoding or "ascii"
+                print(line.encode(enc, errors="replace").decode(enc), flush=True)
     pipe.close()
 
 
@@ -491,6 +909,7 @@ def merge_worker_summaries(model, output_dir, input_dir, n_workers, selection=No
 
 # Module requis par backend, pour verifier que l'env courant convient
 BACKEND_MODULES = {
+    "boxes": "mmdet",
     "mmpose": "mmpose",
     "sapiens": "torch",
     "sapiens2": "transformers",
@@ -578,6 +997,13 @@ def run_model_here(model, options):
         run_workers(n_workers, model, options)
         return
 
+    if backend == "boxes":
+        process_boxes(model, input_dir=options["input_dir"], output_dir=options["output_dir"],
+                      overwrite=options["overwrite"], recursive=options["recursive"],
+                      shard=tuple(shard) if shard else None,
+                      selection=resolve_selection(model, options),
+                      boxes_cfg=options.get("boxes"))
+        return
     process_model(model, input_dir=options["input_dir"], output_dir=options["output_dir"],
                   annotate=options["annotate"], overwrite=options["overwrite"],
                   recursive=options["recursive"], shard=tuple(shard) if shard else None,
@@ -591,11 +1017,14 @@ def resolve_selection(model, options):
 
 
 def run_models(models, input_dir, output_dir, annotate=True, overwrite=False,
-               recursive=False, n_workers=1, selection=None, detector=None):
+               recursive=False, n_workers=1, selection=None, detector=None, boxes=None):
     """Enchaine les modeles de MODELS, chacun dans son env.
 
     n_workers > 1 : les videos d'un modele sont reparties entre autant de
     sous-processus (surchargeable par entree de MODELS avec "n_workers").
+    boxes : reglages de la passe de boites (voir DEFAULT_BOXES) ; si "enabled",
+    les modeles mmpose / sapiens2 n'estiment la pose que dans la boite du sujet
+    choisie sur toute la video.
     """
     input_dir = os.path.abspath(input_dir)
     output_dir = os.path.abspath(output_dir)
@@ -619,23 +1048,52 @@ def run_models(models, input_dir, output_dir, annotate=True, overwrite=False,
             raise SystemExit(f"### [ARRET] detecteur inconnu : {name!r} "
                              f"(attendu {sorted(DETECTORS)})")
 
+    boxes = dict(DEFAULT_BOXES, **(boxes or {}))
+    unknown = set(boxes) - set(DEFAULT_BOXES)
+    if unknown:
+        raise SystemExit(f"### [ARRET] cle(s) de BOXES inconnue(s) : {sorted(unknown)} "
+                         f"(attendu {sorted(DEFAULT_BOXES)})")
+    options["boxes"] = boxes
+
+    # Detecteur porte par chaque entree (transmis aux sous-processus et workers)
+    models = [dict(m, detector=m.get("detector", detector) or DEFAULT_DETECTOR)
+              for m in models]
+    if boxes["enabled"]:
+        # Passe 1 (une par detecteur utilise), placee avant les modeles de pose
+        passes = []
+        for m in models:
+            if m.get("backend", config.BACKEND) not in BOX_BACKENDS:
+                continue
+            m["boxes_label"] = boxes_label(m["detector"])
+            if all(p["label"] != m["boxes_label"] for p in passes):
+                passes.append({"backend": "boxes", "detector": m["detector"],
+                               "label": m["boxes_label"], "env": boxes["env"]})
+        models = passes + models
+
     last_mmpose_label = None
     for index, model in enumerate(models, start=1):
-        # Detecteur porte par l'entree (transmis aux sous-processus et workers)
-        model = dict(model, detector=model.get("detector", detector) or DEFAULT_DETECTOR)
         backend = model.get("backend", config.BACKEND)
         # Sapiens2 sans "boxes_from" : boites du dernier modele mmpose de la liste
-        if backend == "sapiens2" and not model.get("boxes_from") and last_mmpose_label:
+        if (backend == "sapiens2" and not model.get("boxes_from") and last_mmpose_label
+                and not model.get("boxes_label")):
             model["boxes_from"] = last_mmpose_label
         if backend == "mmpose":
             last_mmpose_label = model_identity(model)[2]
         env = model.get("env")
         label = model.get("label") or model.get("pose_model") or backend
-        boxes = (f"boites du JSON '{reference_label_of(model)}'" if backend == "sapiens2"
-                 else f"detecteur {model['detector']}")
+        if backend == "boxes":
+            boxes_txt = f"detection + choix du sujet sur toute la video, {model['detector']}"
+        elif model.get("boxes_label"):
+            boxes_txt = f"boites du sujet '{model['boxes_label']}'"
+        elif backend == "sapiens2":
+            boxes_txt = f"boites du JSON '{reference_label_of(model)}'"
+        else:
+            boxes_txt = f"detecteur {model['detector']}"
+            if boxes["enabled"]:
+                boxes_txt += " (backend sans boites imposees : choix frame par frame)"
         print(f"\n{'=' * 70}")
         print(f"### MODELE {index}/{len(models)} : {label} "
-              f"(backend {backend}, env {env or current_env_name()}, {boxes}, "
+              f"(backend {backend}, env {env or current_env_name()}, {boxes_txt}, "
               f"{model.get('n_workers', n_workers)} worker(s))")
         print(f"{'=' * 70}")
 
@@ -702,6 +1160,29 @@ if __name__ == "__main__":
         "reacquire_after": 60,
     }
 
+    # Boites du sujet calculees AVANT la pose, sur toute la video (modeles
+    # mmpose et sapiens2) : passe 1 = DETECTOR sur toutes les frames, boites
+    # reliees en pistes, sujet = piste la plus centrale sur l'ensemble de la
+    # video (PERSON_SELECTION["mode"]), trous combles ; passe 2 = pose dans
+    # cette seule boite. Les autres backends gardent le choix frame par frame.
+    BOXES = {
+        "enabled": True,
+        # Env conda de la passe 1 (il faut mmdet)
+        "env": "MMPose_PhD",
+        # Trou de detection comble par interpolation de la boite si <= n frames
+        # (0 = aucun, None = sans limite) ; rien n'est invente avant la premiere
+        # ni apres la derniere detection du sujet
+        "fill_gaps": 30,
+        # Deux boites sont la meme personne si IoU >= link_iou et aires dans un
+        # rapport <= max_area_change ; une piste survit a link_max_gap frames vides
+        "link_iou": 0.3,
+        "link_max_gap": 30,
+        "max_area_change": 2.0,
+        # Piste candidate au titre de sujet si presente sur >= cette fraction
+        # des frames ou quelqu'un est detecte (ecarte les passages brefs)
+        "min_coverage": 0.1,
+    }
+
     # Modeles 2D, lances dans l'ordre (decommenter ceux a utiliser).
     # "label" nomme le sous-dossier de sortie ; "env" est l'env conda du modele
     # (sous-processus si different de l'env courant). Seuils et points ecrits :
@@ -761,10 +1242,10 @@ if __name__ == "__main__":
         #     "label": "sapiens-0.6b",
         #     "env": "MMPose_PhD",
         # },
-        # {   # Sapiens2 : pas de detecteur propre, il relit les boites (personne
-        #     # deja choisie) du JSON d'un modele mmpose place AVANT lui dans la
-        #     # liste ; "boxes_from" = label de ce modele (defaut : le dernier
-        #     # modele mmpose de la liste)
+        # {   # Sapiens2 : pas de detecteur propre. Avec BOXES["enabled"], il
+        #     # utilise les boites du sujet de la passe 1 (RTMW inutile). Sinon il
+        #     # relit les boites du JSON d'un modele mmpose place AVANT lui ;
+        #     # "boxes_from" = label de ce modele (defaut : le dernier mmpose)
         #     "backend": "sapiens2",
         #     "pose_model": config.SAPIENS2_0_4b_MODEL,
         #     "label": "sapiens2-0.4b",
@@ -776,5 +1257,5 @@ if __name__ == "__main__":
     print("### DEMARRAGE")
     run_models(MODELS, INPUT_DIR, OUTPUT_DIR, annotate=ANNOTATE, overwrite=OVERWRITE,
                recursive=RECURSIVE, n_workers=N_WORKERS,
-               selection=PERSON_SELECTION, detector=DETECTOR)
+               selection=PERSON_SELECTION, detector=DETECTOR, boxes=BOXES)
     print("\n### TERMINE")

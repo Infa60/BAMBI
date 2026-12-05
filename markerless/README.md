@@ -6,6 +6,7 @@ de videos et, pour chaque modele choisi, ecrit dans le dossier de sortie :
 
 ```
 <sortie>/
+├── _boites-<detecteur>/      boites du sujet par video (passe 1, voir BOXES)
 └── <label>/                  un dossier par modele (ex. rtmw-x-wholebody, vitpose-h)
     ├── <video_id>.json       keypoints 2D (format du pipeline ENABLE, pixels image)
     ├── <video_id>_pose.mp4   video annotee
@@ -34,8 +35,8 @@ dossier de sortie (deux modeles ne s'ecrasent jamais), `env` est l'env conda du 
 (sous-processus si different de l'env courant ; env introuvable -> modele saute).
 
 Entrees pretes en commentaire : RTMW-x (defaut), RTMW-l, RTMPose-l, ViTPose-H, YOLO-Pose,
-MediaPipe, OpenPose (BODY_25 et portage PyTorch), Sapiens, Sapiens2. Sapiens2 lit les
-boites du JSON RTMW de la meme video : garder RTMW avant lui dans la liste.
+MediaPipe, OpenPose (BODY_25 et portage PyTorch), Sapiens, Sapiens2. Sapiens2 n'a pas de
+detecteur propre : il utilise les boites du sujet (voir `BOXES`).
 
 ## Detecteur de personnes
 
@@ -52,31 +53,69 @@ surchargeable par entree de `MODELS` avec `"detector"`) :
 
 Detecteurs mmdet entraines sur COCO, dont seule la classe « personne » est gardee. Les
 poids sont telecharges au premier usage (cache torch). Sans effet pour les backends autres
-que `mmpose` (un message le signale). Le detecteur utilise est ecrit dans `resume_pose.json`.
+que `mmpose` et de la passe de boites (`BOXES`). Le detecteur utilise est ecrit dans
+`resume_pose.json`.
 
-### Sapiens2 avec un de ces detecteurs
+## Boites du sujet calculees sur toute la video (`BOXES`)
 
-Sapiens2 n'a pas de detecteur propre : il relit, frame par frame, la boite de la personne
-deja choisie (critere centre + suivi) dans le JSON d'un modele `mmpose` lance **avant lui**.
-Pour donner a Sapiens2 les boites de DINO, on met donc RTMW avec ce detecteur juste avant :
+Avec `BOXES["enabled"] = True` (defaut du bloc `__main__`), les modeles `mmpose` et
+`sapiens2` tournent en deux passes :
 
-```python
-DETECTOR = "dino-swin-l"
-MODELS = [
-    {"backend": "mmpose", "pose_model": config.POSE_MODEL,
-     "label": config.POSE_MODEL_LABEL, "env": "MMPose_PhD"},          # boites DINO
-    {"backend": "sapiens2", "pose_model": config.SAPIENS2_0_4b_MODEL,
-     "label": "sapiens2-0.4b", "env": "Sapiens2"},                    # relit ces boites
-]
+1. **Passe 1 : boites** (env `BOXES["env"]`, il faut mmdet). `DETECTOR` tourne seul sur
+   toutes les frames et toutes les boites sont gardees. Les boites sont reliees en pistes
+   (une piste = une personne : IoU >= `link_iou` et taille comparable, `max_area_change`).
+   La piste du sujet est choisie **sur l'ensemble de la video** : celle dont le centre est
+   le plus proche du centre de l'image en mediane (`PERSON_SELECTION["mode"] = "center"`).
+   Une erreur a la premiere frame n'a donc plus d'effet. Les morceaux de la meme piste,
+   coupee par une longue absence, sont recolles. Une personne qui passe devant (boite de
+   taille differente) n'est jamais reprise.
+2. **Gap filling** : un trou de detection du sujet de <= `fill_gaps` frames est comble par
+   interpolation lineaire de la boite. Rien n'est invente avant la premiere ni apres la
+   derniere detection.
+3. **Passe 2 : pose** dans cette seule boite, frame par frame. Pour RTMW et ViTPose, le
+   detecteur MMPose n'est pas charge. Sapiens2 lit ces boites directement : RTMW n'est
+   plus necessaire avant lui.
+
+```
+<sortie>/_boites-<detecteur>/<video_id>.json
+    snapshots[i] : bbox du sujet, bbox_source ("detected" / "interpolated" / null),
+                   n_persons_detected
+    detections   : toutes les boites de chaque frame (pour recalculer le choix)
+    target       : pistes choisies, nb de frames detectees / interpolees / sans boite
 ```
 
-`"boxes_from": "<label>"` dans l'entree Sapiens2 choisit le modele dont lire les boites ;
-par defaut, c'est le dernier modele `mmpose` de la liste. Si son JSON manque pour une
-video, la video est ignoree avec un message (le modele n'est pas charge pour rien).
+Dans le JSON de pose, chaque frame porte `bbox_source` et `n_persons_detected`, et
+`params.boxes` donne les reglages utilises.
 
-## Choix de la personne analysee
+```python
+BOXES = {
+    "enabled": True,
+    "env": "MMPose_PhD",       # env de la passe 1
+    "fill_gaps": 30,           # trou comble si <= 30 frames (0 = aucun, None = sans limite)
+    "link_iou": 0.3,           # meme personne d'une frame a l'autre si IoU >= 0.3...
+    "max_area_change": 2.0,    # ... et aires dans un rapport <= 2
+    "link_max_gap": 30,        # une piste survit a 30 frames sans boite
+    "min_coverage": 0.1,       # candidate si presente sur >= 10 % des frames avec quelqu'un
+}
+```
 
-Le pipeline ENABLE garde la personne dont la boite est la plus grande. Ici, le choix se
+- **Reprise** : modifier un reglage de `BOXES` (sauf `env`) ne relance pas la detection.
+  Le choix du sujet est recalcule a partir des detections enregistrees, puis seules les
+  videos dont les boites ont change sont retraitees. Changer de `DETECTOR` cree un autre
+  dossier `_boites-<detecteur>`.
+- **Frames sans boite** : une frame reste sans boite si le trou depasse `fill_gaps` ou
+  si elle est avant la premiere ou apres la derniere detection. Elle est alors ecrite sans
+  detection (`score: 0`).
+- **Autres backends** : YOLO, OpenPose, MediaPipe et Sapiens 1 gardent leur propre
+  detection, avec le choix frame par frame ci-dessous.
+- **Desactiver** : avec `BOXES["enabled"] = False`, on revient au choix frame par frame.
+  Sapiens2 relit alors les boites du JSON d'un modele `mmpose` place avant lui
+  (`"boxes_from": "<label>"`, par defaut le dernier modele `mmpose` de la liste).
+
+## Choix de la personne analysee (frame par frame)
+
+Utilise quand `BOXES` est desactive, et pour les backends sans boites imposees. Avec
+`BOXES`, seul `"mode"` sert (critere du choix de la piste). Le pipeline ENABLE garde la personne dont la boite est la plus grande. Ici, le choix se
 regle avec `PERSON_SELECTION` (bloc `__main__`, surchargeable par entree de `MODELS` avec
 `"selection": {...}`), sans modifier les fichiers ENABLE : l'adaptateur remplace la
 fonction de selection a l'execution.
