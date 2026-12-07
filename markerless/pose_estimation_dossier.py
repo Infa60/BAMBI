@@ -84,7 +84,7 @@ def output_paths(video_path, input_dir, output_dir, model_folder):
 # "person"). Les autres sont des detecteurs mmdet COCO (80 classes) dont on
 # garde la classe 0 (personne). Poids telecharges au premier usage dans le
 # cache torch (~/.cache/torch/hub/checkpoints).
-#   nom -> (config relative a mmdet/.mim/configs, poids, classes gardees, AP COCO)
+#   nom -> (config relative a mmdet/.mim/configs, poids, classes gardees, mAP COCO 80 classes)
 DETECTORS = {
     "rtmdet-m-person": None,   # defaut ENABLE / MMPose
     "rtmdet-x": (
@@ -1138,6 +1138,7 @@ if __name__ == "__main__":
     #   "dino-r50"        -> AP 50.1, 253 Mo, transformer : plus robuste aux occlusions
     #   "dino-swin-l"     -> AP 57.2, 837 Mo, le meilleur, tres lent sans GPU
     DETECTOR = "dino-swin-l"
+
 
     # Personne analysee quand plusieurs sont detectees (surchargeable par entree
     # de MODELS avec "selection": {...}, memes cles) :
