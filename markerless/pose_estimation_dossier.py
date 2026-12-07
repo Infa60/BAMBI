@@ -313,9 +313,10 @@ BOX_BACKENDS = ("mmpose", "sapiens2")   # modeles top-down pouvant recevoir les 
 # Reglages par defaut (cles de BOXES dans le bloc __main__)
 DEFAULT_BOXES = {"enabled": False, "env": "MMPose_PhD", "fill_gaps": 30,
                  "link_iou": 0.3, "link_max_gap": 30, "max_area_change": 2.0,
-                 "min_coverage": 0.1}
+                 "min_coverage": 0.1, "stitch_candidates": True}
 # Reglages qui ne changent que le choix de piste (recalcul sans redetection)
-_TRACK_KEYS = ("fill_gaps", "link_iou", "link_max_gap", "max_area_change", "min_coverage")
+_TRACK_KEYS = ("fill_gaps", "link_iou", "link_max_gap", "max_area_change", "min_coverage",
+               "stitch_candidates")
 
 
 def boxes_label(detector):
@@ -400,7 +401,7 @@ def _median_box(track):
 
 def choose_target(detections, width, height, mode="center", min_area_ratio=0.0,
                   link_iou=0.3, link_max_gap=30, max_area_change=2.0, min_coverage=0.1,
-                  fill_gaps=30, **_):
+                  fill_gaps=30, stitch_candidates=True, **_):
     """Boite du sujet a chaque frame, choisie sur toute la video.
 
     1. pistes (link_tracks) ;
@@ -411,6 +412,12 @@ def choose_target(detections, width, height, mode="center", min_area_ratio=0.0,
     4. les autres morceaux de la meme personne (piste coupee par une longue
        absence) sont recolles : pas de frame en commun avec le sujet, et boite
        semblable a la boite du sujet la plus proche dans le temps ;
+    4b. stitch_candidates : les autres pistes candidates (longues), de la plus
+       centrale a la moins centrale, sont ajoutees si elles sont avant le
+       debut ou apres la fin des frames deja retenues (<= 5 % de leurs frames
+       dans cet intervalle). Couvre un sujet dont la boite change brusquement (bebe
+       deplace, camera recadree) ; une personne presente EN MEME TEMPS que le
+       sujet n'est jamais ajoutee ;
     5. trous de <= fill_gaps frames combles par interpolation lineaire
        (None = sans limite, 0 = aucun) ; avant la premiere et apres la derniere
        boite, rien n'est invente.
@@ -445,6 +452,8 @@ def choose_target(detections, width, height, mode="center", min_area_ratio=0.0,
                     for b in t.values()]
             scores.append(float(np.median(dist)) / diag)
         main = int(np.argmin(scores))
+    order = (list(np.argsort([-a for a in areas])) if mode == "largest"
+             else list(np.argsort(scores)))
 
     chosen = dict(candidates[main])
     info["chosen_tracks"].append(_track_info(candidates[main], n_frames))
@@ -462,6 +471,21 @@ def choose_target(detections, width, height, mode="center", min_area_ratio=0.0,
         if ok:
             chosen.update(t)
             info["chosen_tracks"].append(_track_info(t, n_frames))
+
+    # Autres pistes longues, sans chevauchement avec le sujet
+    if stitch_candidates:
+        used = {id(candidates[main])}
+        for i in order:
+            t = candidates[i]
+            if id(t) in used or (mode != "largest" and not np.isfinite(scores[i])):
+                continue
+            # seulement avant le debut ou apres la fin du sujet deja retenu :
+            # une piste au milieu (ex. adulte devant le bebe non detecte) est exclue
+            lo, hi = min(chosen), max(chosen)
+            if sum(lo <= f <= hi for f in t) <= 0.05 * len(t):
+                chosen.update({f: b for f, b in t.items() if f not in chosen})
+                info["chosen_tracks"].append(_track_info(t, n_frames))
+                used.add(id(t))
 
     for f, box in chosen.items():
         boxes[f], sources[f] = box, "detected"
@@ -660,9 +684,28 @@ def boxes_changed(json_path, boxes_json):
     if not used:
         return True
     changed = {k: v for k, v in used.items() if k not in ("detector", "json")} != current
+    if changed and _same_boxes(json_path, boxes_json):
+        tag_boxes(json_path, boxes_json)   # memes boites : seuls les reglages notes changent
+        return False
     if changed:
         print(f"### {os.path.basename(json_path)} : boites du sujet modifiees -> retraitement")
     return changed
+
+
+def _same_boxes(json_path, boxes_json):
+    """True si le JSON de pose a ete fait exactement avec les boites de boxes_json."""
+    with open(json_path) as f:
+        done = [s.get("bbox") for s in json.load(f).get("snapshots", [])]
+    with open(boxes_json) as f:
+        ref = [s.get("bbox") for s in json.load(f)["snapshots"]]
+    if len(done) != len(ref):
+        return False
+    for a, b in zip(done, ref):
+        if (a is None) != (b is None):
+            return False
+        if a is not None and max(abs(u - v) for u, v in zip(a, b)) > 0.05:
+            return False
+    return True
 
 
 def tag_boxes(json_path, boxes_json):
@@ -1151,7 +1194,7 @@ if __name__ == "__main__":
     #   "dino-swin-l"      -> mAP 57.2, 837 Mo, generaliste, le plus lent
     #   "yolox-x-humanart" -> specialise humain (Human-Art : photos + dessins,
     #                         sculptures, poses inhabituelles), AP 61.3 sur Human-Art
-    DETECTOR = "dino-swin-l"
+    DETECTOR = "rtmdet-m-person"   # meilleur sur 9 videos BAMBI (comparer_detecteurs, 2026-12-07)
 
 
     # Personne analysee quand plusieurs sont detectees (surchargeable par entree
@@ -1196,6 +1239,10 @@ if __name__ == "__main__":
         # Piste candidate au titre de sujet si presente sur >= cette fraction
         # des frames ou quelqu'un est detecte (ecarte les passages brefs)
         "min_coverage": 0.1,
+        # Ajouter aussi les autres pistes candidates (de la plus centrale a la
+        # moins centrale) la ou elles ne chevauchent pas le sujet : utile si la
+        # boite du sujet change brusquement (bebe deplace, camera recadree)
+        "stitch_candidates": True,
     }
 
     # Modeles 2D, lances dans l'ordre (decommenter ceux a utiliser).
