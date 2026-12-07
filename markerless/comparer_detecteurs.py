@@ -42,6 +42,9 @@ config = P.config
 THRESHOLDS = (0.05, 0.1, 0.2, 0.3, 0.5)
 REFERENCE = P.DEFAULT_DETECTOR
 
+# Dossier des sorties (bilan .txt et .json), surchargeable avec --sortie
+OUTPUT_DIR = r"S:\KLab\#SHARE\RESEARCH\BAMBI\Data\Kinematic analysis\Test_detecteur"
+
 
 def iter_frames(video_path, n_frames=None):
     """Toutes les frames (n_frames None) ou n_frames reparties dans la video."""
@@ -208,7 +211,8 @@ def save(out_dir, text, results, n_frames):
 def main():
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     parser.add_argument("entree", help="video ou dossier de videos")
-    parser.add_argument("--sortie", default=".", help="dossier du bilan (defaut : ici)")
+    parser.add_argument("--sortie", default=OUTPUT_DIR,
+                        help=f"dossier du bilan (defaut : {OUTPUT_DIR})")
     parser.add_argument("--detecteurs", nargs="+", default=list(P.DETECTORS),
                         choices=list(P.DETECTORS))
     parser.add_argument("--frames", type=int, default=0,

@@ -176,7 +176,9 @@ Le bilan contient :
 3. les classes vues a la place d'une personne (« teddy bear », « bed »...) ;
 4. le verdict : le classement et la valeur de `DETECTOR` a mettre dans le script.
 
-Il est ecrit dans `<sortie>/comparaison_detecteurs.txt` (et `.json` pour les chiffres), mis
+Il est ecrit dans `<sortie>/comparaison_detecteurs.txt` (et `.json` pour les chiffres) ;
+`<sortie>` vaut par defaut `S:\KLab\#SHARE\RESEARCH\BAMBI\Data\Kinematic analysis\Test_detecteur`
+(constante `OUTPUT_DIR` en tete du script, ou `--sortie`). Le bilan est mis
 a jour apres chaque detecteur : si la nuit est interrompue, les detecteurs deja passes sont
 gardes. Un detecteur en echec (ex. telechargement) est saute.
 
