@@ -50,6 +50,7 @@ surchargeable par entree de `MODELS` avec `"detector"`) :
 | `rtmdet-x` | 52.6 | 377 Mo | generaliste, meme famille, plus grand |
 | `dino-r50` | 50.1 | 253 Mo | generaliste, transformer (DINO), ResNet-50 |
 | `dino-swin-l` | 57.2 | 837 Mo | generaliste, le meilleur sur COCO, le plus lent |
+| `yolox-x-humanart` | — (61.3 sur Human-Art) | ~380 Mo | specialise humain : Human-Art (photos + dessins, sculptures), poses inhabituelles |
 
 Le mAP COCO est une moyenne sur 80 classes : il ne dit pas lequel trouve le mieux les
 personnes, encore moins des bebes. Choisir avec `comparer_detecteurs.py` sur ses propres

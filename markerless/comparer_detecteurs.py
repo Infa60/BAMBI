@@ -220,6 +220,10 @@ def main():
     parser.add_argument("--recursive", action="store_true", help="inclure les sous-dossiers")
     args = parser.parse_args()
 
+    if not os.path.exists(args.entree):
+        raise SystemExit(f"### [ARRET] introuvable : {args.entree}\n"
+                         f"###         donner le chemin reel d'une video ou d'un dossier, "
+                         f"entre guillemets")
     input_dir = args.entree if os.path.isdir(args.entree) else os.path.dirname(args.entree)
     videos = (P.list_videos(args.entree, args.recursive) if os.path.isdir(args.entree)
               else [args.entree])

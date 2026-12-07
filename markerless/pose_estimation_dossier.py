@@ -104,6 +104,16 @@ DETECTORS = {
         "dino-5scale_swin-l_8xb2-12e_coco/"
         "dino-5scale_swin-l_8xb2-12e_coco_20230228_072924-a654145f.pth",
         (0,), 57.2),
+    # YOLOX-x entraine sur Human-Art (MMPose / RTMPose) : humains reels et
+    # representes (dessins, sculptures...), poses et apparences inhabituelles.
+    # Pour l'inference, la config Human-Art d'origine est identique a celle de
+    # YOLOX-x COCO de mmdet (meme reseau, tete 80 classes, meme pre-traitement) :
+    # on la reutilise avec les poids Human-Art. AP 61.3 sur Human-Art (pas COCO).
+    "yolox-x-humanart": (
+        "yolox/yolox_x_8xb8-300e_coco.py",
+        "https://download.openmmlab.com/mmpose/v1/projects/rtmposev1/"
+        "yolox_x_8xb8-300e_humanart-a39d44ed.pth",
+        (0,), None),
 }
 DEFAULT_DETECTOR = "rtmdet-m-person"
 
@@ -1132,11 +1142,15 @@ if __name__ == "__main__":
     N_WORKERS = 1
 
     # Detecteur de personnes des modeles mmpose (surchargeable par entree de
-    # MODELS avec "detector"). AP COCO / poids / vitesse :
-    #   "rtmdet-m-person" -> defaut ENABLE, rapide
-    #   "rtmdet-x"        -> AP 52.6, 377 Mo, ~2-3x plus lent que rtmdet-m
-    #   "dino-r50"        -> AP 50.1, 253 Mo, transformer : plus robuste aux occlusions
-    #   "dino-swin-l"     -> AP 57.2, 837 Mo, le meilleur, tres lent sans GPU
+    # MODELS avec "detector"). mAP COCO = moyenne sur 80 classes, PAS le score
+    # sur les personnes (encore moins sur les bebes) : choisir avec
+    # comparer_detecteurs.py sur ses videos.
+    #   "rtmdet-m-person"  -> defaut ENABLE, specialise personne (COCO+Objects365), rapide
+    #   "rtmdet-x"         -> mAP 52.6, 377 Mo, generaliste 80 classes
+    #   "dino-r50"         -> mAP 50.1, 253 Mo, generaliste, transformer
+    #   "dino-swin-l"      -> mAP 57.2, 837 Mo, generaliste, le plus lent
+    #   "yolox-x-humanart" -> specialise humain (Human-Art : photos + dessins,
+    #                         sculptures, poses inhabituelles), AP 61.3 sur Human-Art
     DETECTOR = "dino-swin-l"
 
 
