@@ -84,7 +84,7 @@ def output_paths(video_path, input_dir, output_dir, model_folder):
 # "person"). Les autres sont des detecteurs mmdet COCO (80 classes) dont on
 # garde la classe 0 (personne). Poids telecharges au premier usage dans le
 # cache torch (~/.cache/torch/hub/checkpoints).
-#   nom -> (config relative a mmdet/.mim/configs, poids, classes gardees, AP COCO)
+#   nom -> (config relative a mmdet/.mim/configs, poids, classes gardees, mAP COCO 80 classes)
 DETECTORS = {
     "rtmdet-m-person": None,   # defaut ENABLE / MMPose
     "rtmdet-x": (
@@ -1132,11 +1132,13 @@ if __name__ == "__main__":
     N_WORKERS = 1
 
     # Detecteur de personnes des modeles mmpose (surchargeable par entree de
-    # MODELS avec "detector"). AP COCO / poids / vitesse :
-    #   "rtmdet-m-person" -> defaut ENABLE, rapide
-    #   "rtmdet-x"        -> AP 52.6, 377 Mo, ~2-3x plus lent que rtmdet-m
-    #   "dino-r50"        -> AP 50.1, 253 Mo, transformer : plus robuste aux occlusions
-    #   "dino-swin-l"     -> AP 57.2, 837 Mo, le meilleur, tres lent sans GPU
+    # MODELS avec "detector"). mAP COCO = moyenne sur 80 classes, PAS le score
+    # sur les personnes (encore moins sur les bebes) : tester sur ses videos
+    # avec comparer_detecteurs.py avant de choisir.
+    #   "rtmdet-m-person" -> defaut ENABLE, specialise personne (COCO+Objects365), rapide
+    #   "rtmdet-x"        -> mAP 52.6, 377 Mo, generaliste 80 classes
+    #   "dino-r50"        -> mAP 50.1, 253 Mo, generaliste, transformer
+    #   "dino-swin-l"     -> mAP 57.2, 837 Mo, generaliste, le plus lent
     DETECTOR = "rtmdet-x"
 
     # Personne analysee quand plusieurs sont detectees (surchargeable par entree

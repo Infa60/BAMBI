@@ -44,12 +44,16 @@ Les modeles MMPose (RTMW, ViTPose...) detectent d'abord les personnes, puis esti
 pose dans chaque boite. Le detecteur se choisit avec `DETECTOR` (bloc `__main__`,
 surchargeable par entree de `MODELS` avec `"detector"`) :
 
-| `DETECTOR` | AP COCO | Poids | Remarque |
+| `DETECTOR` | mAP COCO (80 classes) | Poids | Remarque |
 |---|---|---|---|
-| `rtmdet-m-person` | — | deja en cache | defaut ENABLE / MMPose, rapide |
-| `rtmdet-x` | 52.6 | 377 Mo | meme famille, plus grand |
-| `dino-r50` | 50.1 | 253 Mo | transformer (DINO), backbone ResNet-50 |
-| `dino-swin-l` | 57.2 | 837 Mo | le plus precis, tres lent sans GPU |
+| `rtmdet-m-person` | — (personne seule) | deja en cache | defaut ENABLE, specialise personne (COCO + Objects365), rapide |
+| `rtmdet-x` | 52.6 | 377 Mo | generaliste, meme famille, plus grand |
+| `dino-r50` | 50.1 | 253 Mo | generaliste, transformer (DINO), ResNet-50 |
+| `dino-swin-l` | 57.2 | 837 Mo | generaliste, le meilleur sur COCO, le plus lent |
+
+Le mAP COCO est une moyenne sur 80 classes : il ne dit pas lequel trouve le mieux les
+personnes, encore moins des bebes. Choisir avec `comparer_detecteurs.py` sur ses propres
+videos (voir plus bas).
 
 Detecteurs mmdet entraines sur COCO, dont seule la classe « personne » est gardee. Les
 poids sont telecharges au premier usage (cache torch). Sans effet pour les backends autres
@@ -152,6 +156,29 @@ fusionnes dans `resume_pose.json` a la fin.
 - Avec un GPU, ~3 Go de VRAM par worker RTMW-x ; le gain plafonne vers 3-4 workers.
 - Une video n'est jamais decoupee : le gain n'existe qu'avec plusieurs videos.
 - La reprise fonctionne pareil : chaque worker saute les videos dont le JSON existe.
+
+## Comparer les detecteurs sur ses videos
+
+Fait pour tourner en batch la nuit (env `MMPose_PhD`, depuis ce dossier) : chaque
+detecteur passe sur toutes les frames de toutes les videos, puis le bilan est affiche.
+
+```bash
+python comparer_detecteurs.py "<dossier_videos>" --sortie "<dossier_bilan>"
+python comparer_detecteurs.py "<dossier_videos>" --detecteurs rtmdet-m-person dino-swin-l
+python comparer_detecteurs.py "<dossier_videos>" --frames 300    # 300 frames par video
+```
+
+Le bilan contient :
+1. le total par detecteur : % de frames avec une personne selon le seuil (0.05 a 0.5), score
+   median, frames sauvees ou perdues par rapport a `rtmdet-m-person`, temps par frame, et
+   nombre de videos a moins de 50 % ;
+2. le detail par video, au seuil `BBOX_THR`, avec le meilleur detecteur marque ;
+3. les classes vues a la place d'une personne (« teddy bear », « bed »...) ;
+4. le verdict : le classement et la valeur de `DETECTOR` a mettre dans le script.
+
+Il est ecrit dans `<sortie>/comparaison_detecteurs.txt` (et `.json` pour les chiffres), mis
+a jour apres chaque detecteur : si la nuit est interrompue, les detecteurs deja passes sont
+gardes. Un detecteur en echec (ex. telechargement) est saute.
 
 ## Lancement
 
