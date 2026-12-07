@@ -32,7 +32,7 @@ import traceback
 # Dossier du pipeline ENABLE (contient config.py, backends/, pose2d/...)
 WP3_POSE_DIR = os.environ.get(
     "WP3_POSE_DIR",
-    r"C:\Users\bourgema\OneDrive - Université de Genève\Documents\ENABLE\WP3\wp3"
+    r"C:\Users\bourgema\Documents\wp3"
     r"\batch_new_pose_estimation",
 )
 if not os.path.isfile(os.path.join(WP3_POSE_DIR, "config.py")):
@@ -1116,13 +1116,13 @@ if __name__ == "__main__":
         sys.exit(0)
 
     # Dossiers (surchargeables en ligne de commande : script.py <entree> <sortie>)
-    INPUT_DIR = r"C:\chemin\vers\videos"
-    OUTPUT_DIR = r"C:\chemin\vers\sortie"
+    INPUT_DIR = r"S:\KLab\#SHARE\RESEARCH\BAMBI\Data\Kinematic analysis\Testdata for markerless"
+    OUTPUT_DIR = r"S:\KLab\#SHARE\RESEARCH\BAMBI\Data\Kinematic analysis\result_data_markerless"
     if len(sys.argv) >= 3:
         INPUT_DIR, OUTPUT_DIR = sys.argv[1], sys.argv[2]
 
     ANNOTATE = True       # ecrire la video annotee
-    OVERWRITE = False     # retraiter les videos deja faites
+    OVERWRITE = True     # retraiter les videos deja faites
     RECURSIVE = False     # inclure les sous-dossiers de INPUT_DIR
 
     # Processus paralleles par modele (1 = sequentiel), surchargeable par entree
@@ -1137,7 +1137,7 @@ if __name__ == "__main__":
     #   "rtmdet-x"        -> AP 52.6, 377 Mo, ~2-3x plus lent que rtmdet-m
     #   "dino-r50"        -> AP 50.1, 253 Mo, transformer : plus robuste aux occlusions
     #   "dino-swin-l"     -> AP 57.2, 837 Mo, le meilleur, tres lent sans GPU
-    DETECTOR = "rtmdet-x"
+    DETECTOR = "dino-swin-l"
 
     # Personne analysee quand plusieurs sont detectees (surchargeable par entree
     # de MODELS avec "selection": {...}, memes cles) :
@@ -1172,11 +1172,11 @@ if __name__ == "__main__":
         # Trou de detection comble par interpolation de la boite si <= n frames
         # (0 = aucun, None = sans limite) ; rien n'est invente avant la premiere
         # ni apres la derniere detection du sujet
-        "fill_gaps": 30,
+        "fill_gaps": 200,
         # Deux boites sont la meme personne si IoU >= link_iou et aires dans un
         # rapport <= max_area_change ; une piste survit a link_max_gap frames vides
         "link_iou": 0.3,
-        "link_max_gap": 30,
+        "link_max_gap": 200,
         "max_area_change": 2.0,
         # Piste candidate au titre de sujet si presente sur >= cette fraction
         # des frames ou quelqu'un est detecte (ecarte les passages brefs)
@@ -1188,12 +1188,18 @@ if __name__ == "__main__":
     # (sous-processus si different de l'env courant). Seuils et points ecrits :
     # config.py du pipeline ENABLE.
     MODELS = [
-        {   # top-down convolutif, corps entier : 23 points + mains (defaut)
+        {   # RTMW + DINO : produit les boîtes (bébé choisi au centre + suivi)
             "backend": "mmpose",
             "pose_model": config.POSE_MODEL,
             "label": config.POSE_MODEL_LABEL,
             "env": "MMPose_PhD",
         },
+        # {   # top-down convolutif, corps entier : 23 points + mains (defaut)
+        #     "backend": "mmpose",
+        #     "pose_model": config.POSE_MODEL,
+        #     "label": config.POSE_MODEL_LABEL,
+        #     "env": "MMPose_PhD",
+        # },
         # {   # plus leger
         #     "backend": "mmpose",
         #     "pose_model": "rtmw-l_8xb320-270e_cocktail14-384x288",
@@ -1242,16 +1248,14 @@ if __name__ == "__main__":
         #     "label": "sapiens-0.6b",
         #     "env": "MMPose_PhD",
         # },
-        # {   # Sapiens2 : pas de detecteur propre. Avec BOXES["enabled"], il
-        #     # utilise les boites du sujet de la passe 1 (RTMW inutile). Sinon il
-        #     # relit les boites du JSON d'un modele mmpose place AVANT lui ;
-        #     # "boxes_from" = label de ce modele (defaut : le dernier mmpose)
-        #     "backend": "sapiens2",
-        #     "pose_model": config.SAPIENS2_0_4b_MODEL,
-        #     "label": "sapiens2-0.4b",
-        #     "env": "Sapiens2",
-        #     # "boxes_from": "rtmw-x-wholebody",
-        # },
+
+
+        {   # Sapiens2 : lit les boites du JSON RTMW (lancer RTMW avant)
+            "backend": "sapiens2",
+            "pose_model": config.SAPIENS2_0_4b_MODEL,
+            "label": "sapiens2-0.4b",
+            "env": "Sapiens2",
+        },
     ]
 
     print("### DEMARRAGE")
