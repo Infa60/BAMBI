@@ -735,6 +735,100 @@ def tag_boxes(json_path, boxes_json):
 
 
 # ==========================================
+# VIDEO ANNOTEE : TOUTES LES BOITES
+# ==========================================
+# ENABLE ne dessine les autres personnes que si le sujet est trouve, et en
+# trait fin. L'adaptateur remplace a l'execution le dessin de pose2d.extractor :
+# a chaque frame, TOUTES les boites detectees sont affichees (jaune, avec leur
+# score), la boite du sujet en vert (comme ENABLE), et une ligne d'etat dit si
+# le sujet est detecte, interpole ou non trouve. On voit ainsi si le choix de
+# la boite est mauvais ou si la boite n'a pas pu etre trouvee.
+
+COLOR_ALL_BOXES = (0, 220, 255)     # BGR jaune : toutes les personnes detectees
+STATUS_COLORS = {"detected": (0, 200, 0), "interpolated": (0, 140, 255), None: (0, 0, 255)}
+STATUS_TEXT = {"detected": "Sujet : detecte", "interpolated": "Sujet : boite interpolee",
+               None: "Sujet : NON TROUVE"}
+
+# Boites de la video en cours : JSON de la passe 1 (BOXES) ou predictions de
+# la frame en cours (choix frame par frame)
+_draw = {"detections": None, "sources": None, "current": []}
+
+
+def set_annotation_boxes(boxes_json=None):
+    """A appeler avant chaque video : boites de la passe 1, ou None."""
+    _draw.update(detections=None, sources=None, current=[])
+    if boxes_json and os.path.exists(boxes_json):
+        with open(boxes_json) as f:
+            payload = json.load(f)
+        _draw["detections"] = payload.get("detections")
+        _draw["sources"] = [s.get("bbox_source") for s in payload.get("snapshots", [])]
+
+
+def _frame_item(items, frame_index, default=None):
+    if items is None or frame_index is None or frame_index >= len(items):
+        return default
+    return items[frame_index]
+
+
+def _score_of(prediction):
+    score = prediction.get("bbox_score")
+    try:
+        return float(score[0] if hasattr(score, "__len__") else score)
+    except (TypeError, ValueError, IndexError):
+        return None
+
+
+def install_annotation():
+    """Remplace le dessin et note les boites de chaque frame (pose2d.extractor).
+
+    A appeler apres install_person_selection (qui remet extractor.infer_frame).
+    """
+    import cv2
+    import pose2d.extractor as extractor
+    from pose2d import annotation, inference
+
+    infer = extractor.infer_frame
+
+    def infer_recording_boxes(frame, pose_model, *args, **kwargs):
+        predictions = infer(frame, pose_model, *args, **kwargs)
+        _draw["current"] = [list(inference._as_bbox(p)) + [_score_of(p)]
+                            for p in predictions]
+        return predictions
+
+    def draw_all_boxes(frame, keypoints, bbox=None, other_bboxes=None, frame_index=None,
+                       n_persons=None):
+        if _draw["detections"] is not None:     # passe 1 : toutes les detections
+            boxes = _frame_item(_draw["detections"], frame_index, [])
+            source = _frame_item(_draw["sources"], frame_index)
+        else:                                   # frame par frame
+            boxes = _draw["current"]
+            source = "detected"
+        if bbox is None:
+            source = None
+
+        viz = annotation.draw_pose(frame, keypoints, bbox=bbox, other_bboxes=[],
+                                   frame_index=frame_index, n_persons=len(boxes))
+        for box in boxes:
+            if bbox is not None and _iou(box, bbox) > 0.9:   # boite du sujet
+                continue
+            p1, p2 = (int(box[0]), int(box[1])), (int(box[2]), int(box[3]))
+            cv2.rectangle(viz, p1, p2, COLOR_ALL_BOXES, 2)
+            if len(box) > 4 and box[4] is not None:
+                cv2.putText(viz, f"{box[4]:.2f}", (p1[0] + 4, p1[1] + 22),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.6, COLOR_ALL_BOXES, 2, cv2.LINE_AA)
+        if bbox is not None and source == "interpolated":
+            cv2.putText(viz, "interpolee", (int(bbox[0]) + 4, int(bbox[3]) - 8),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.6, STATUS_COLORS["interpolated"], 2,
+                        cv2.LINE_AA)
+        cv2.putText(viz, STATUS_TEXT[source], (15, 40 + 3 * 32), color=STATUS_COLORS[source],
+                    **annotation.TEXT_SETTINGS)
+        return viz
+
+    extractor.infer_frame = infer_recording_boxes
+    extractor.draw_pose = draw_all_boxes
+
+
+# ==========================================
 # TRAITEMENT D'UN MODELE (dans le bon env)
 # ==========================================
 
@@ -772,6 +866,7 @@ def process_model(model, input_dir, output_dir, annotate=True, overwrite=False,
         install_person_selection("largest", track=False)
     else:
         install_person_selection(**selection)
+    install_annotation()
 
     videos = list_videos(input_dir, recursive)
     if shard:
@@ -826,6 +921,7 @@ def process_model(model, input_dir, output_dir, annotate=True, overwrite=False,
         out_video = annotated_path if annotate else None
         started = time.time()
         reset_person_tracking()
+        set_annotation_boxes(reference_json if box_label else None)
         try:
             if hasattr(pose_model, "extract_video"):   # MediaPipe : extraction propre
                 stats = pose_model.extract_video(video_path, json_path,
@@ -834,7 +930,8 @@ def process_model(model, input_dir, output_dir, annotate=True, overwrite=False,
                 stats = extract_video(video_path=video_path, json_path=json_path,
                                       pose_model=pose_model, annotated_path=out_video,
                                       model_name=pose_model_name,
-                                      reference_json=reference_json)
+                                      reference_json=reference_json,
+                                      max_joint_jump_ratio=None)   # pas de filtre anti-saut
                 if box_label:
                     tag_boxes(json_path, reference_json)
                 else:

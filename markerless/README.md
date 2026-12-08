@@ -145,6 +145,33 @@ PERSON_SELECTION = {
   (`params.person_selection`, `params.person_tracking`) et dans `resume_pose.json`.
 - MediaPipe (une seule personne) n'est pas concerne.
 
+## Video annotee et filtre des points
+
+Le dessin d'ENABLE est remplace a l'execution, pour verifier le choix de la boite :
+
+- **Boite verte** : le sujet, sur lequel la pose est estimee. Le mot « interpolee » est
+  ajoute si la boite vient du gap filling.
+- **Boites jaunes, avec leur score** : toutes les autres personnes detectees. Elles sont
+  affichees meme quand le sujet n'est pas trouve.
+- **Ligne d'etat, en haut a gauche** : « Sujet : detecte » (vert), « boite interpolee »
+  (orange) ou « NON TROUVE » (rouge). « Personnes » donne le nombre de boites detectees.
+
+Pour lire la video :
+- **Sujet NON TROUVE sans aucune boite jaune** : le detecteur n'a trouve personne.
+- **Sujet NON TROUVE avec une boite jaune sur le bebe** : mauvais choix ou mauvais suivi.
+- **Boite verte sur quelqu'un d'autre** : mauvais choix de piste.
+
+Avec `BOXES`, les boites jaunes sont toutes les detections de la passe 1. En choix frame
+par frame, ce sont celles du detecteur MMPose. Attention : quand celui-ci ne trouve
+personne, il prend l'image entiere comme boite.
+
+**Filtre anti-saut desactive** : ENABLE retire un point qui bouge de plus de 25 % de la
+boite entre deux frames (`MAX_JOINT_JUMP_RATIO`). Apres une mauvaise boite, ce filtre
+pouvait bloquer tous les points de la bonne boite jusqu'a la prochaine frame vide.
+L'adaptateur le desactive (`max_joint_jump_ratio: null` dans le JSON) sans modifier
+`config.py`. Les points sont ecrits tels que le modele les donne (seul le seuil de
+confiance `MIN_CONF` s'applique). Le filtrage se fait ensuite au post-traitement.
+
 ## Workers paralleles
 
 `N_WORKERS = n` (ou `"n_workers": n` dans une entree de `MODELS`) repartit les videos d'un
