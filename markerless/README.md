@@ -61,13 +61,25 @@ poids sont telecharges au premier usage (cache torch). Sans effet pour les backe
 que `mmpose` et de la passe de boites (`BOXES`). Le detecteur utilise est ecrit dans
 `resume_pose.json`.
 
-## Boites du sujet calculees sur toute la video (`BOXES`)
+## Boites du sujet calculees avant la pose (`BOXES`)
 
 Avec `BOXES["enabled"] = True` (defaut du bloc `__main__`), les modeles `mmpose` et
-`sapiens2` tournent en deux passes :
+`sapiens2` tournent en deux passes. `DETECTOR` tourne d'abord seul sur toutes les frames
+et toutes les boites sont gardees ; le choix de la boite du sujet depend de
+`BOXES["strategy"]` :
 
-1. **Passe 1 : boites** (env `BOXES["env"]`, il faut mmdet). `DETECTOR` tourne seul sur
-   toutes les frames et toutes les boites sont gardees. Les boites sont reliees en pistes
+- **`"frame"` (defaut)** : a chaque frame, la boite **la plus centrale** (centre le plus
+  proche du centre de l'image, en gauche-droite et en haut-bas, chaque ecart rapporte a la
+  largeur / hauteur de l'image ; la plus grande si `PERSON_SELECTION["mode"] = "largest"`).
+  L'interpolation ne sert **que sur les frames ou aucune boite n'est detectee** (trou de
+  <= `fill_gaps` frames, entre deux boites ; rien avant la premiere ni apres la derniere).
+  Des qu'une boite existe, elle est prise, meme si ce n'est pas le bebe : la video annotee
+  le montre. Les reglages `link_*`, `min_coverage`, `stitch_candidates` sont ignores.
+- **`"video"`** : choix d'une piste sur toute la video, detaille ci-dessous.
+
+Strategie `"video"` :
+
+1. **Passe 1 : boites** (env `BOXES["env"]`, il faut mmdet). Les boites sont reliees en pistes
    (une piste = une personne : IoU >= `link_iou` et taille comparable, `max_area_change`).
    La piste du sujet est choisie **sur l'ensemble de la video** : celle dont le centre est
    le plus proche du centre de l'image en mediane (`PERSON_SELECTION["mode"] = "center"`),
@@ -97,7 +109,9 @@ Dans le JSON de pose, chaque frame porte `bbox_source` et `n_persons_detected`, 
 BOXES = {
     "enabled": True,
     "env": "MMPose_PhD",       # env de la passe 1
+    "strategy": "frame",       # "frame" = plus centrale a chaque frame, "video" = piste
     "fill_gaps": 30,           # trou comble si <= 30 frames (0 = aucun, None = sans limite)
+    # reglages suivants : strategie "video" seulement
     "link_iou": 0.3,           # meme personne d'une frame a l'autre si IoU >= 0.3...
     "max_area_change": 2.0,    # ... et aires dans un rapport <= 2
     "link_max_gap": 30,        # une piste survit a 30 frames sans boite

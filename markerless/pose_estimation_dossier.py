@@ -311,22 +311,29 @@ def tag_person_selection(json_path, mode, min_area_ratio, track, track_min_iou,
 # BOITES CALCULEES SUR TOUTE LA VIDEO (2 passes)
 # ==========================================
 # Passe 1 (env mmdet) : le detecteur tourne seul sur toutes les frames ; toutes
-# les boites sont gardees, reliees en pistes (une piste = une personne), puis la
-# piste du sujet est choisie sur l'ENSEMBLE de la video (la plus centrale en
-# mediane, et non a la premiere frame). Les trous de detection de cette piste
-# sont combles par interpolation. Resultat : <sortie>/_boites-<detecteur>/<id>.json
+# les boites sont gardees. Strategie "frame" (defaut) : a chaque frame, la boite
+# la plus centrale ; les frames sans aucune detection sont comblees par
+# interpolation. Strategie "video" : boites reliees en pistes, piste du sujet
+# choisie sur toute la video, trous de cette piste interpoles.
+# Resultat : <sortie>/_boites-<detecteur>/<id>.json
 # Passe 2 : les modeles de pose (mmpose, sapiens2) estiment la pose uniquement
 # dans ces boites ; aucune autre personne n'est jamais traitee.
 
 BOX_BACKENDS = ("mmpose", "sapiens2")   # modeles top-down pouvant recevoir les boites
 
 # Reglages par defaut (cles de BOXES dans le bloc __main__)
-DEFAULT_BOXES = {"enabled": False, "env": "MMPose_PhD", "fill_gaps": 30,
+DEFAULT_BOXES = {"enabled": False, "env": "MMPose_PhD", "strategy": "frame", "fill_gaps": 30,
                  "link_iou": 0.3, "link_max_gap": 30, "max_area_change": 2.0,
                  "min_coverage": 0.1, "stitch_candidates": True}
+# strategy : "frame" = a chaque frame, la boite la plus centrale (ou la plus
+#            grande en mode "largest") ; interpolation seulement sur les frames
+#            sans AUCUNE boite detectee.
+#            "video" = piste du sujet choisie sur toute la video (link_*,
+#            min_coverage, stitch_candidates ne servent qu'a ce mode).
+BOX_STRATEGIES = ("frame", "video")
 # Reglages qui ne changent que le choix de piste (recalcul sans redetection)
-_TRACK_KEYS = ("fill_gaps", "link_iou", "link_max_gap", "max_area_change", "min_coverage",
-               "stitch_candidates")
+_TRACK_KEYS = ("strategy", "fill_gaps", "link_iou", "link_max_gap", "max_area_change",
+               "min_coverage", "stitch_candidates")
 
 
 def boxes_label(detector):
@@ -409,10 +416,58 @@ def _median_box(track):
     return list(np.median(np.array(list(track.values())), axis=0))
 
 
+def _interpolate_gaps(boxes, sources, fill_gaps, only=None):
+    """Comble par interpolation lineaire les trous de <= fill_gaps frames entre
+    deux boites connues (None = sans limite, 0 = aucun). only(f) : si donne,
+    un trou n'est comble que si toutes ses frames le permettent."""
+    known = [f for f, b in enumerate(boxes) if b is not None]
+    for a, b in zip(known, known[1:]):
+        gap = b - a - 1
+        if gap <= 0 or (fill_gaps is not None and gap > fill_gaps):
+            continue
+        if only is not None and not all(only(f) for f in range(a + 1, b)):
+            continue
+        for f in range(a + 1, b):
+            w = (f - a) / (b - a)
+            boxes[f] = [(1 - w) * u + w * v for u, v in zip(boxes[a], boxes[b])]
+            sources[f] = "interpolated"
+
+
+def choose_per_frame(detections, width, height, mode="center", min_area_ratio=0.0,
+                     fill_gaps=30):
+    """A chaque frame, la boite la plus centrale (mode "center" : centre le plus
+    proche du centre de l'image, en x et en y) ou la plus grande ("largest").
+    min_area_ratio : ignore les boites plus petites que cette fraction de la plus
+    grande de la frame. Interpolation seulement sur les frames ou AUCUNE boite
+    n'est detectee (trous de <= fill_gaps frames, entre deux boites)."""
+    n_frames = len(detections)
+    boxes = [None] * n_frames
+    sources = [None] * n_frames
+    for f, dets in enumerate(detections):
+        if not dets:
+            continue
+        areas = [_area(d) for d in dets]
+        if mode == "largest":
+            best = max(range(len(dets)), key=lambda i: areas[i])
+        else:
+            keep = [i for i in range(len(dets)) if areas[i] >= min_area_ratio * max(areas)]
+            best = min(keep, key=lambda i: center_distance(dets[i], width, height))
+        boxes[f], sources[f] = list(dets[best][:4]), "detected"
+    _interpolate_gaps(boxes, sources, fill_gaps, only=lambda f: not detections[f])
+    info = {"strategy": "frame",
+            "n_detected": sum(s == "detected" for s in sources),
+            "n_interpolated": sum(s == "interpolated" for s in sources),
+            "n_missing": sum(s is None for s in sources)}
+    return boxes, sources, info
+
+
 def choose_target(detections, width, height, mode="center", min_area_ratio=0.0,
                   link_iou=0.3, link_max_gap=30, max_area_change=2.0, min_coverage=0.1,
-                  fill_gaps=30, stitch_candidates=True, **_):
-    """Boite du sujet a chaque frame, choisie sur toute la video.
+                  fill_gaps=30, stitch_candidates=True, strategy="frame", **_):
+    """Boite du sujet a chaque frame.
+
+    strategy "frame" : voir choose_per_frame (boite la plus centrale a chaque
+    frame). strategy "video" : piste choisie sur toute la video, ci-dessous.
 
     1. pistes (link_tracks) ;
     2. pistes candidates : presentes sur >= min_coverage des frames ou une
@@ -435,6 +490,11 @@ def choose_target(detections, width, height, mode="center", min_area_ratio=0.0,
     Retourne (boites par frame ou None, source par frame, infos).
     """
     import numpy as np
+
+    if strategy not in BOX_STRATEGIES:
+        raise ValueError(f"BOXES['strategy'] inconnu : {strategy!r} (attendu {BOX_STRATEGIES})")
+    if strategy == "frame":
+        return choose_per_frame(detections, width, height, mode, min_area_ratio, fill_gaps)
 
     n_frames = len(detections)
     tracks = link_tracks(detections, link_iou, link_max_gap, max_area_change)
@@ -499,15 +559,7 @@ def choose_target(detections, width, height, mode="center", min_area_ratio=0.0,
         boxes[f], sources[f] = box, "detected"
 
     # Interpolation des trous
-    known = sorted(chosen)
-    for a, b in zip(known, known[1:]):
-        gap = b - a - 1
-        if gap <= 0 or (fill_gaps is not None and gap > fill_gaps):
-            continue
-        for f in range(a + 1, b):
-            w = (f - a) / (b - a)
-            boxes[f] = [(1 - w) * u + w * v for u, v in zip(chosen[a], chosen[b])]
-            sources[f] = "interpolated"
+    _interpolate_gaps(boxes, sources, fill_gaps)
 
     info.update(n_detected=sum(s == "detected" for s in sources),
                 n_interpolated=sum(s == "interpolated" for s in sources),
@@ -626,7 +678,9 @@ def process_boxes(model, input_dir, output_dir, overwrite=False, recursive=False
 
         target = payload["target"]
         n = payload["n_frames"] or 1
-        print(f"###    OK : {payload['n_frames']} frames, {target['n_tracks']} piste(s), "
+        tracks_txt = (f"{target['n_tracks']} piste(s), " if "n_tracks" in target
+                      else "plus centrale par frame, ")
+        print(f"###    OK : {payload['n_frames']} frames, {tracks_txt}"
               f"sujet detecte {target['n_detected'] / n * 100:.1f}% + interpole "
               f"{target['n_interpolated'] / n * 100:.1f}%, sans boite "
               f"{target['n_missing'] / n * 100:.1f}% ({time.time() - started:.0f} s)")
@@ -734,9 +788,11 @@ def tag_boxes(json_path, boxes_json):
             snap["bbox_source"] = ref[i]["bbox_source"]
             snap["n_persons_detected"] = ref[i]["n_persons_detected"]
     params = payload.setdefault("params", {})
-    params["person_selection"] = ("video_track_closest_to_image_center"
+    prefix = ("frame" if boxes["params"].get("strategy", "video") == "frame"
+              else "video_track")
+    params["person_selection"] = (f"{prefix}_closest_to_image_center"
                                   if boxes["params"]["mode"] == "center"
-                                  else "video_track_largest_bbox")
+                                  else f"{prefix}_largest_bbox")
     params["person_tracking"] = None
     params["boxes"] = dict(boxes["params"], detector=boxes["detector"],
                            json=os.path.abspath(boxes_json))
@@ -1184,7 +1240,8 @@ def run_models(models, input_dir, output_dir, annotate=True, overwrite=False,
     sous-processus (surchargeable par entree de MODELS avec "n_workers").
     boxes : reglages de la passe de boites (voir DEFAULT_BOXES) ; si "enabled",
     les modeles mmpose / sapiens2 n'estiment la pose que dans la boite du sujet
-    choisie sur toute la video.
+    choisie par boxes["strategy"] ("frame" : plus centrale a chaque frame ;
+    "video" : piste choisie sur toute la video).
     """
     input_dir = os.path.abspath(input_dir)
     output_dir = os.path.abspath(output_dir)
@@ -1213,6 +1270,9 @@ def run_models(models, input_dir, output_dir, annotate=True, overwrite=False,
     if unknown:
         raise SystemExit(f"### [ARRET] cle(s) de BOXES inconnue(s) : {sorted(unknown)} "
                          f"(attendu {sorted(DEFAULT_BOXES)})")
+    if boxes["strategy"] not in BOX_STRATEGIES:
+        raise SystemExit(f"### [ARRET] BOXES['strategy'] inconnu : {boxes['strategy']!r} "
+                         f"(attendu {BOX_STRATEGIES})")
     options["boxes"] = boxes
 
     # Detecteur porte par chaque entree (transmis aux sous-processus et workers)
@@ -1242,7 +1302,9 @@ def run_models(models, input_dir, output_dir, annotate=True, overwrite=False,
         env = model.get("env")
         label = model.get("label") or model.get("pose_model") or backend
         if backend == "boxes":
-            boxes_txt = f"detection + choix du sujet sur toute la video, {model['detector']}"
+            boxes_txt = (f"detection + choix du sujet "
+                         f"{'a chaque frame' if boxes['strategy'] == 'frame' else 'sur toute la video'}"
+                         f", {model['detector']}")
         elif model.get("boxes_label"):
             boxes_txt = f"boites du sujet '{model['boxes_label']}'"
         elif backend == "sapiens2":
@@ -1325,20 +1387,25 @@ if __name__ == "__main__":
         "reacquire_after": 60,
     }
 
-    # Boites du sujet calculees AVANT la pose, sur toute la video (modeles
-    # mmpose et sapiens2) : passe 1 = DETECTOR sur toutes les frames, boites
-    # reliees en pistes, sujet = piste la plus centrale sur l'ensemble de la
-    # video (PERSON_SELECTION["mode"]), trous combles ; passe 2 = pose dans
-    # cette seule boite. Les autres backends gardent le choix frame par frame.
+    # Boites du sujet calculees AVANT la pose (modeles mmpose et sapiens2) :
+    # passe 1 = DETECTOR sur toutes les frames, choix de la boite du sujet ;
+    # passe 2 = pose dans cette seule boite. Les autres backends gardent le
+    # choix frame par frame.
     BOXES = {
         "enabled": True,
         # Env conda de la passe 1 (il faut mmdet)
         "env": "MMPose_PhD",
-        # Trou de detection comble par interpolation de la boite si <= n frames
-        # (0 = aucun, None = sans limite) ; rien n'est invente avant la premiere
-        # ni apres la derniere detection du sujet
+        # "frame" : a chaque frame, la boite la plus centrale (PERSON_SELECTION
+        #           ["mode"] = "center") ; interpolation UNIQUEMENT sur les
+        #           frames ou aucune boite n'est detectee.
+        # "video" : piste du sujet choisie sur toute la video (reglages link_*,
+        #           min_coverage, stitch_candidates ci-dessous, ignores en "frame")
+        "strategy": "frame",
+        # Trou (frames sans detection) comble par interpolation de la boite si
+        # <= n frames (0 = aucun, None = sans limite) ; rien n'est invente avant
+        # la premiere ni apres la derniere boite
         "fill_gaps": 200,
-        # Deux boites sont la meme personne si IoU >= link_iou et aires dans un
+        # [mode "video"] Deux boites sont la meme personne si IoU >= link_iou et aires dans un
         # rapport <= max_area_change ; une piste survit a link_max_gap frames vides
         "link_iou": 0.3,
         "link_max_gap": 200,
