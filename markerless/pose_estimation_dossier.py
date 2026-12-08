@@ -213,6 +213,17 @@ def _iou(a, b):
     return inter / union if union > 0 else 0.0
 
 
+def center_distance(box, width, height):
+    """Distance du centre de la boite au centre de l'image, en gauche-droite ET
+    en haut-bas, chaque axe rapporte a la taille de l'image (0 = au centre,
+    0.5 = au bord sur un axe) : un decalage de 10 % de la largeur compte autant
+    qu'un decalage de 10 % de la hauteur, quel que soit le format de la video."""
+    import math
+    dx = ((box[0] + box[2]) / 2 - width / 2) / (width or 1)
+    dy = ((box[1] + box[3]) / 2 - height / 2) / (height or 1)
+    return math.hypot(dx, dy)
+
+
 def install_person_selection(mode, min_area_ratio=0.0, track=True, track_min_iou=0.3,
                              reacquire_after=60):
     """Installe le choix de la personne dans pose2d.extractor.
@@ -251,8 +262,7 @@ def install_person_selection(mode, min_area_ratio=0.0, track=True, track_min_iou
             return int(np.argmax(areas))
         height, width = _state["hw"]
         candidates = np.flatnonzero(areas >= min_area_ratio * areas.max())
-        dist = [np.hypot((boxes[i][0] + boxes[i][2]) / 2 - width / 2,
-                         (boxes[i][1] + boxes[i][3]) / 2 - height / 2) for i in candidates]
+        dist = [center_distance(boxes[i], width, height) for i in candidates]
         return int(candidates[int(np.argmin(dist))])
 
     def select(predictions):
@@ -442,15 +452,13 @@ def choose_target(detections, width, height, mode="center", min_area_ratio=0.0,
     if mode == "largest":
         main = int(np.argmax(areas))
     else:
-        diag = np.hypot(width, height) / 2 or 1.0
         scores = []
         for t, area in zip(candidates, areas):
             if area < min_area_ratio * max(areas):
                 scores.append(np.inf)
                 continue
-            dist = [np.hypot((b[0] + b[2]) / 2 - width / 2, (b[1] + b[3]) / 2 - height / 2)
-                    for b in t.values()]
-            scores.append(float(np.median(dist)) / diag)
+            dist = [center_distance(b, width, height) for b in t.values()]
+            scores.append(float(np.median(dist)))
         main = int(np.argmin(scores))
     order = (list(np.argsort([-a for a in areas])) if mode == "largest"
              else list(np.argsort(scores)))
@@ -517,6 +525,8 @@ def build_boxes_payload(base, detections, selection, boxes_cfg):
     """Choix du sujet + JSON de boites (format lu par Sapiens2 : snapshots[].bbox)."""
     params = {k: boxes_cfg[k] for k in _TRACK_KEYS}
     params.update(mode=selection["mode"], min_area_ratio=selection["min_area_ratio"])
+    # Mesure du "central" (change => choix recalcule depuis les detections stockees)
+    params["center_metric"] = "xy_normalise_par_taille_image"
     boxes, sources, info = choose_target(detections, base["screen_width"],
                                          base["screen_height"], **params)
     snapshots = [{"frame_index": f,

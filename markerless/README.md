@@ -70,7 +70,8 @@ Avec `BOXES["enabled"] = True` (defaut du bloc `__main__`), les modeles `mmpose`
    toutes les frames et toutes les boites sont gardees. Les boites sont reliees en pistes
    (une piste = une personne : IoU >= `link_iou` et taille comparable, `max_area_change`).
    La piste du sujet est choisie **sur l'ensemble de la video** : celle dont le centre est
-   le plus proche du centre de l'image en mediane (`PERSON_SELECTION["mode"] = "center"`).
+   le plus proche du centre de l'image en mediane (`PERSON_SELECTION["mode"] = "center"`),
+   en gauche-droite et en haut-bas (chaque ecart rapporte a la largeur / hauteur de l'image).
    Une erreur a la premiere frame n'a donc plus d'effet. Les morceaux de la meme piste,
    coupee par une longue absence, sont recolles. Une personne qui passe devant (boite de
    taille differente) n'est jamais reprise.
@@ -135,7 +136,9 @@ PERSON_SELECTION = {
 }
 ```
 
-- **center** : boite dont le centre est le plus proche du centre de l'image.
+- **center** : boite dont le centre est le plus proche du centre de l'image, horizontalement
+  et verticalement ; chaque ecart est rapporte a la largeur / hauteur de l'image, donc 10 %
+  de decalage compte pareil dans les deux sens, quel que soit le format de la video.
 - **Suivi** : a partir de la premiere detection, on garde a chaque frame la boite qui
   recouvre le plus (IoU) celle de la frame precedente. Si aucune ne la recouvre assez, la
   frame est ecrite sans detection (`score: 0`) plutot que de basculer sur une autre
